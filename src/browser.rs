@@ -17,7 +17,8 @@ use tracing::{debug, info, warn};
 use url::{form_urlencoded, Url};
 
 use crate::queue::{
-    AppSnapshot, PlaybackPhase, PlaybackStatus, PlayerCommand, QueueItem, QueueState,
+    AppSnapshot, JellyfinPlaybackEvent, PlaybackPhase, PlaybackStatus, PlayerCommand, QueueItem,
+    QueueState,
 };
 use crate::source::VideoSource;
 
@@ -25,6 +26,30 @@ const LOAD_GRACE_PERIOD: Duration = Duration::from_secs(3);
 const FULLSCREEN_RETRY_WINDOW: Duration = Duration::from_secs(5);
 const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(300);
+const JELLYFIN_PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+
+fn secs_to_ticks(secs: f64) -> i64 {
+    if !secs.is_finite() || secs <= 0.0 {
+        return 0;
+    }
+    (secs * 10_000_000.0).round() as i64
+}
+
+fn ticks_to_secs(ticks: i64) -> f64 {
+    if ticks <= 0 {
+        0.0
+    } else {
+        ticks as f64 / 10_000_000.0
+    }
+}
+
+struct JellyfinTracking {
+    last_report_at: Instant,
+    last_paused: bool,
+    last_muted: bool,
+    last_volume: u8,
+    last_position_secs: f64,
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +66,9 @@ struct PollTelemetry {
     is_fullscreen: bool,
     #[serde(default)]
     is_ad: bool,
+    volume: Option<f64>,
+    #[serde(default)]
+    muted: bool,
     title: Option<String>,
     error: Option<String>,
 }
@@ -215,6 +243,32 @@ impl BrowserController {
                     .finish();
                 format!("{}/player?{}", self.local_player_base_url, query)
             }
+            VideoSource::Jellyfin => {
+                if let Some(meta) = &item.jellyfin {
+                    let mut serializer = form_urlencoded::Serializer::new(String::new());
+                    serializer.append_pair("src", &meta.stream_url);
+                    serializer.append_pair("id", &item.id.to_string());
+                    if meta.start_position_ticks > 0 {
+                        serializer.append_pair(
+                            "start",
+                            &format!("{:.3}", ticks_to_secs(meta.start_position_ticks)),
+                        );
+                    }
+                    if let Some(sub) = &meta.subtitle_url {
+                        serializer.append_pair("sub", sub);
+                    }
+                    if let Some(title) = &item.title {
+                        serializer.append_pair("title", title);
+                    }
+                    format!("{}/player?{}", self.local_player_base_url, serializer.finish())
+                } else {
+                    let query = form_urlencoded::Serializer::new(String::new())
+                        .append_pair("src", &item.url)
+                        .append_pair("id", &item.id.to_string())
+                        .finish();
+                    format!("{}/player?{}", self.local_player_base_url, query)
+                }
+            }
         }
     }
 
@@ -244,7 +298,7 @@ impl BrowserController {
     async fn prepare_playback(&self, page: &Page, source: VideoSource) -> Result<()> {
         let deadline = Instant::now() + STARTUP_WAIT_TIMEOUT;
         let selector = match source {
-            VideoSource::DirectVideo => "#player",
+            VideoSource::DirectVideo | VideoSource::Jellyfin => "#player",
             VideoSource::YouTube | VideoSource::Twitch => "video",
         };
 
@@ -305,6 +359,74 @@ impl BrowserController {
             }
             return true;
         })()"#;
+        eval_with_gesture(&page, js).await?;
+        Ok(())
+    }
+
+    pub async fn set_paused(&mut self, paused: bool) -> Result<()> {
+        let Some(page) = self.page.clone() else {
+            return Err(anyhow!("No active controlled tab"));
+        };
+        let js = if paused {
+            "(() => { const v = document.querySelector('video'); if (!v) return false; v.pause(); return true; })()"
+        } else {
+            "(() => { const v = document.querySelector('video'); if (!v) return false; v.play().catch(() => {}); return true; })()"
+        };
+        eval_with_gesture(&page, js).await?;
+        Ok(())
+    }
+
+    pub async fn seek(&mut self, position_secs: f64) -> Result<()> {
+        let Some(page) = self.page.clone() else {
+            return Err(anyhow!("No active controlled tab"));
+        };
+        let target = position_secs.max(0.0);
+        let js = format!(
+            "(() => {{ const v = document.querySelector('video'); if (!v) return false; v.currentTime = {target:.3}; return true; }})()"
+        );
+        eval_with_gesture(&page, &js).await?;
+        Ok(())
+    }
+
+    pub async fn set_volume(&mut self, level: u8) -> Result<()> {
+        let Some(page) = self.page.clone() else {
+            return Err(anyhow!("No active controlled tab"));
+        };
+        let vol = (level.min(100) as f64) / 100.0;
+        let js = format!(
+            "(() => {{ const v = document.querySelector('video'); if (!v) return false; v.volume = {vol:.3}; v.muted = false; return true; }})()"
+        );
+        eval_with_gesture(&page, &js).await?;
+        Ok(())
+    }
+
+    pub async fn adjust_volume(&mut self, delta: i8) -> Result<()> {
+        let Some(page) = self.page.clone() else {
+            return Err(anyhow!("No active controlled tab"));
+        };
+        let step = (delta as f64) / 100.0;
+        let js = format!(
+            "(() => {{ const v = document.querySelector('video'); if (!v) return false; v.volume = Math.min(1, Math.max(0, v.volume + ({step:.3}))); v.muted = false; return true; }})()"
+        );
+        eval_with_gesture(&page, &js).await?;
+        Ok(())
+    }
+
+    pub async fn set_muted(&mut self, muted: Option<bool>) -> Result<()> {
+        let Some(page) = self.page.clone() else {
+            return Err(anyhow!("No active controlled tab"));
+        };
+        let js = match muted {
+            Some(true) => {
+                "(() => { const v = document.querySelector('video'); if (!v) return false; v.muted = true; return true; })()"
+            }
+            Some(false) => {
+                "(() => { const v = document.querySelector('video'); if (!v) return false; v.muted = false; return true; })()"
+            }
+            None => {
+                "(() => { const v = document.querySelector('video'); if (!v) return false; v.muted = !v.muted; return true; })()"
+            }
+        };
         eval_with_gesture(&page, js).await?;
         Ok(())
     }
@@ -434,7 +556,7 @@ fn start_playback_script(source: VideoSource) -> &'static str {
                 return true;
             })()"#
         }
-        VideoSource::DirectVideo => {
+        VideoSource::DirectVideo | VideoSource::Jellyfin => {
             r#"(() => {
                 const v = document.querySelector('#player');
                 if (!v) return false;
@@ -476,7 +598,7 @@ fn fullscreen_script(source: VideoSource) -> &'static str {
                 return false;
             })()"#
         }
-        VideoSource::DirectVideo => {
+        VideoSource::DirectVideo | VideoSource::Jellyfin => {
             r#"(() => {
                 if (document.fullscreenElement) return true;
                 const v = document.querySelector('#player') || document.querySelector('video');
@@ -506,6 +628,8 @@ fn telemetry_script(source: VideoSource) -> &'static str {
                     duration: v && Number.isFinite(v.duration) ? v.duration : null,
                     isFullscreen: Boolean(document.fullscreenElement),
                     isAd,
+                    volume: v && Number.isFinite(v.volume) ? v.volume : null,
+                    muted: v ? Boolean(v.muted) : false,
                     title: title || null,
                     error: null
                 };
@@ -524,12 +648,14 @@ fn telemetry_script(source: VideoSource) -> &'static str {
                     duration: v && Number.isFinite(v.duration) ? v.duration : null,
                     isFullscreen: Boolean(document.fullscreenElement),
                     isAd: false,
+                    volume: v && Number.isFinite(v.volume) ? v.volume : null,
+                    muted: v ? Boolean(v.muted) : false,
                     title: title || null,
                     error: null
                 };
             })()"#
         }
-        VideoSource::DirectVideo => {
+        VideoSource::DirectVideo | VideoSource::Jellyfin => {
             r#"(() => {
                 const v = document.querySelector('#player') || document.querySelector('video');
                 return {
@@ -540,6 +666,8 @@ fn telemetry_script(source: VideoSource) -> &'static str {
                     duration: v && Number.isFinite(v.duration) ? v.duration : null,
                     isFullscreen: Boolean(document.fullscreenElement),
                     isAd: false,
+                    volume: v && Number.isFinite(v.volume) ? v.volume : null,
+                    muted: v ? Boolean(v.muted) : false,
                     title: null,
                     error: window.__playerError || null
                 };
@@ -656,14 +784,20 @@ pub fn spawn_controller(
     cdp_url: String,
     devtools_active_port: Option<PathBuf>,
     local_player_base_url: String,
+    jellyfin_enabled: bool,
+    jellyfin_event_tx: Option<mpsc::UnboundedSender<JellyfinPlaybackEvent>>,
     mut cmd_rx: mpsc::Receiver<PlayerCommand>,
     snapshot_tx: watch::Sender<AppSnapshot>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut queue = QueueState::default();
         let mut browser = BrowserController::new(cdp_url, devtools_active_port, local_player_base_url);
-        let mut status = PlaybackStatus::default();
+        let mut status = PlaybackStatus {
+            jellyfin_enabled,
+            ..PlaybackStatus::default()
+        };
         let mut item_started_at: Option<Instant> = None;
+        let mut jf_tracking: Option<JellyfinTracking> = None;
 
         // Initial connection attempt (non-fatal if browser isn't up yet).
         if let Err(err) = browser.ensure_connected().await {
@@ -694,10 +828,43 @@ pub fn spawn_controller(
                             let _ = reply.send(res);
                             if should_autostart {
                                 if let Some(next) = queue.take_next() {
-                                    start_item(&mut browser, &mut status, &mut item_started_at, next).await;
+                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx, next).await;
                                 }
                             }
                             publish(&snapshot_tx, &status, &queue);
+                        }
+                        PlayerCommand::EnqueueItems { items } => {
+                            let should_autostart = !items.is_empty()
+                                && status.current.is_none()
+                                && matches!(status.phase, PlaybackPhase::Idle | PlaybackPhase::Error);
+                            queue.push_back_items(items);
+                            if should_autostart {
+                                if let Some(next) = queue.take_next() {
+                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx, next).await;
+                                }
+                            }
+                            publish(&snapshot_tx, &status, &queue);
+                        }
+                        PlayerCommand::EnqueueFront { items } => {
+                            let should_autostart = !items.is_empty()
+                                && status.current.is_none()
+                                && matches!(status.phase, PlaybackPhase::Idle | PlaybackPhase::Error);
+                            queue.push_front_items(items);
+                            if should_autostart {
+                                if let Some(next) = queue.take_next() {
+                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx, next).await;
+                                }
+                            }
+                            publish(&snapshot_tx, &status, &queue);
+                        }
+                        PlayerCommand::PlayItemsNow { items } => {
+                            if !items.is_empty() {
+                                queue.push_front_items(items);
+                                if let Some(next) = queue.take_next() {
+                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx, next).await;
+                                }
+                                publish(&snapshot_tx, &status, &queue);
+                            }
                         }
                         PlayerCommand::Remove { id, reply } => {
                             let removed = queue.remove(id);
@@ -712,7 +879,7 @@ pub fn spawn_controller(
                         PlayerCommand::PlayNow { id, reply } => {
                             if let Some(item) = queue.take_by_id(id) {
                                 let _ = reply.send(true);
-                                start_item(&mut browser, &mut status, &mut item_started_at, item).await;
+                                start_item(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx, item).await;
                             } else {
                                 let _ = reply.send(false);
                             }
@@ -727,11 +894,56 @@ pub fn spawn_controller(
                             }
                             publish(&snapshot_tx, &status, &queue);
                         }
+                        PlayerCommand::SetPaused(paused) => {
+                            if status.current.is_some() {
+                                if let Err(err) = browser.set_paused(paused).await {
+                                    warn!(error = %err, "Failed to set paused state");
+                                    status.error = Some(err.to_string());
+                                }
+                            }
+                            publish(&snapshot_tx, &status, &queue);
+                        }
+                        PlayerCommand::Seek(position_secs) => {
+                            if status.current.is_some() {
+                                if let Err(err) = browser.seek(position_secs).await {
+                                    warn!(error = %err, "Failed to seek");
+                                    status.error = Some(err.to_string());
+                                }
+                            }
+                            publish(&snapshot_tx, &status, &queue);
+                        }
+                        PlayerCommand::SetVolume(level) => {
+                            if status.current.is_some() {
+                                if let Err(err) = browser.set_volume(level).await {
+                                    warn!(error = %err, "Failed to set volume");
+                                }
+                            }
+                        }
+                        PlayerCommand::AdjustVolume(delta) => {
+                            if status.current.is_some() {
+                                if let Err(err) = browser.adjust_volume(delta).await {
+                                    warn!(error = %err, "Failed to adjust volume");
+                                }
+                            }
+                        }
+                        PlayerCommand::SetMuted(muted) => {
+                            if status.current.is_some() {
+                                if let Err(err) = browser.set_muted(muted).await {
+                                    warn!(error = %err, "Failed to update mute state");
+                                }
+                            }
+                        }
+                        PlayerCommand::SetJellyfinConnected(connected) => {
+                            if status.jellyfin_connected != connected {
+                                status.jellyfin_connected = connected;
+                                publish(&snapshot_tx, &status, &queue);
+                            }
+                        }
                         PlayerCommand::Skip => {
                             if let Some(next) = queue.take_next() {
-                                start_item(&mut browser, &mut status, &mut item_started_at, next).await;
+                                start_item(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx, next).await;
                             } else {
-                                stop_playback(&mut browser, &mut status, &mut item_started_at).await;
+                                stop_playback(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx).await;
                             }
                             publish(&snapshot_tx, &status, &queue);
                         }
@@ -745,7 +957,7 @@ pub fn spawn_controller(
                             publish(&snapshot_tx, &status, &queue);
                         }
                         PlayerCommand::Stop => {
-                            stop_playback(&mut browser, &mut status, &mut item_started_at).await;
+                            stop_playback(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx).await;
                             publish(&snapshot_tx, &status, &queue);
                         }
                         PlayerCommand::ClearQueue => {
@@ -807,6 +1019,37 @@ pub fn spawn_controller(
                                     PlaybackPhase::Playing
                                 };
                                 status.error = None;
+
+                                if let (Some(meta), Some(tx), Some(track)) = (
+                                    current.jellyfin.as_ref(),
+                                    jellyfin_event_tx.as_ref(),
+                                    jf_tracking.as_mut(),
+                                ) {
+                                    let vol_u8 = telemetry
+                                        .volume
+                                        .map(|v| (v.clamp(0.0, 1.0) * 100.0).round() as u8)
+                                        .unwrap_or(track.last_volume);
+                                    let pos_secs = telemetry
+                                        .current_time
+                                        .unwrap_or(track.last_position_secs);
+                                    let changed = track.last_paused != telemetry.paused
+                                        || track.last_muted != telemetry.muted
+                                        || track.last_volume != vol_u8;
+                                    track.last_position_secs = pos_secs;
+                                    if changed || track.last_report_at.elapsed() >= JELLYFIN_PROGRESS_INTERVAL {
+                                        track.last_paused = telemetry.paused;
+                                        track.last_muted = telemetry.muted;
+                                        track.last_volume = vol_u8;
+                                        track.last_report_at = Instant::now();
+                                        let _ = tx.send(JellyfinPlaybackEvent::Progress {
+                                            meta: meta.clone(),
+                                            position_ticks: secs_to_ticks(pos_secs),
+                                            is_paused: telemetry.paused,
+                                            is_muted: telemetry.muted,
+                                            volume_level: vol_u8,
+                                        });
+                                    }
+                                }
                             }
 
                             // Retry fullscreen automatically only during the initial window.
@@ -820,9 +1063,9 @@ pub fn spawn_controller(
                             if elapsed >= LOAD_GRACE_PERIOD && telemetry.ended && !telemetry.is_ad {
                                 info!(id = %current.id, "Current video ended; advancing queue");
                                 if let Some(next) = queue.take_next() {
-                                    start_item(&mut browser, &mut status, &mut item_started_at, next).await;
+                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx, next).await;
                                 } else {
-                                    stop_playback(&mut browser, &mut status, &mut item_started_at).await;
+                                    stop_playback(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx).await;
                                 }
                             }
 
@@ -863,12 +1106,37 @@ pub fn spawn_controller(
     })
 }
 
+fn emit_jf_stopped(
+    jellyfin_event_tx: &Option<mpsc::UnboundedSender<JellyfinPlaybackEvent>>,
+    status: &PlaybackStatus,
+    jf_tracking: &mut Option<JellyfinTracking>,
+) {
+    let Some(track) = jf_tracking.take() else {
+        return;
+    };
+    if let (Some(cur), Some(tx)) = (&status.current, jellyfin_event_tx) {
+        if let Some(meta) = &cur.jellyfin {
+            let _ = tx.send(JellyfinPlaybackEvent::Stopped {
+                meta: meta.clone(),
+                position_ticks: secs_to_ticks(track.last_position_secs),
+                is_paused: track.last_paused,
+                is_muted: track.last_muted,
+                volume_level: track.last_volume,
+            });
+        }
+    }
+}
+
 async fn start_item(
     browser: &mut BrowserController,
     status: &mut PlaybackStatus,
     item_started_at: &mut Option<Instant>,
+    jf_tracking: &mut Option<JellyfinTracking>,
+    jellyfin_event_tx: &Option<mpsc::UnboundedSender<JellyfinPlaybackEvent>>,
     item: QueueItem,
 ) {
+    emit_jf_stopped(jellyfin_event_tx, status, jf_tracking);
+
     status.current = Some(item.clone());
     status.phase = PlaybackPhase::Loading;
     status.current_time_secs = None;
@@ -880,6 +1148,25 @@ async fn start_item(
     match browser.open_item(&item).await {
         Ok(()) => {
             status.cdp_connected = browser.is_connected();
+            if let Some(meta) = &item.jellyfin {
+                let start_secs = ticks_to_secs(meta.start_position_ticks);
+                *jf_tracking = Some(JellyfinTracking {
+                    last_report_at: Instant::now(),
+                    last_paused: false,
+                    last_muted: false,
+                    last_volume: 100,
+                    last_position_secs: start_secs,
+                });
+                if let Some(tx) = jellyfin_event_tx {
+                    let _ = tx.send(JellyfinPlaybackEvent::Started {
+                        meta: meta.clone(),
+                        position_ticks: meta.start_position_ticks,
+                        is_paused: false,
+                        is_muted: false,
+                        volume_level: 100,
+                    });
+                }
+            }
         }
         Err(err) => {
             warn!(id = %item.id, error = format!("{err:#}"), "Failed to start playback");
@@ -894,7 +1181,11 @@ async fn stop_playback(
     browser: &mut BrowserController,
     status: &mut PlaybackStatus,
     item_started_at: &mut Option<Instant>,
+    jf_tracking: &mut Option<JellyfinTracking>,
+    jellyfin_event_tx: &Option<mpsc::UnboundedSender<JellyfinPlaybackEvent>>,
 ) {
+    emit_jf_stopped(jellyfin_event_tx, status, jf_tracking);
+
     if browser.is_connected() {
         let _ = browser.stop().await;
     }

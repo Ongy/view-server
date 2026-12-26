@@ -62,6 +62,38 @@ Environment variables are also supported:
 
 Then open `http://localhost:3000` (or `http://<server-ip>:3000` from another device on your LAN).
 
+## Jellyfin Remote Client ("Cast / Play On")
+
+`view-server` can register itself with a Jellyfin server as a controllable device using the Jellyfin WebSocket remote protocol (`POST /Sessions/Capabilities/Full`, `/socket`, `POST /Items/{id}/PlaybackInfo`, and `/Sessions/Playing*` progress reporting).
+
+Authenticate with a username/password (recommended for appearing under your user's **Cast / Play On** menu):
+
+```bash
+nix run . -- \
+  --jellyfin-url http://192.168.1.10:8096 \
+  --jellyfin-username myuser \
+  --jellyfin-password mypassword \
+  --jellyfin-device-name "Living Room TV"
+```
+
+Or pass an existing access token / API key via `--jellyfin-token` / `JELLYFIN_TOKEN` (and optional `--jellyfin-user-id` / `JELLYFIN_USER_ID`, `--jellyfin-device-id` / `JELLYFIN_DEVICE_ID`).
+
+Supported remote commands:
+- **Play**: `PlayNow`, `PlayNext`, `PlayLast` (Direct Play, Direct Stream, or progressive HTTP MP4 transcode; supports resume position and external WebVTT subtitles).
+- **Playstate**: `Pause`, `Unpause`, `PlayPause`, `Stop`, `NextTrack`, `Seek`.
+- **General**: `ToggleFullscreen`, `SetVolume`, `VolumeUp`, `VolumeDown`, `Mute`, `Unmute`, `ToggleMute`, `DisplayMessage` (logged).
+
+Stream URLs containing Jellyfin `api_key` tokens are omitted from `/api/state` and `/ws` responses.
+
+## Building on Ubuntu (`rustup`)
+
+Because Jellyfin HTTPS/WSS uses `native-tls`, install OpenSSL dev headers and `pkg-config` alongside `build-essential`:
+
+```bash
+sudo apt install -y build-essential pkg-config libssl-dev
+cargo build --release --locked
+```
+
 ## Tests & Lint
 
 `flake.nix` uses [`crane`](https://github.com/ipetkov/crane) (`buildDepsOnly` + `buildPackage`) with `lib.fileset` source filtering, so `nix build`, `nix run`, and `nix flake check` reuse cached dependency artifacts unless `Cargo.toml` or `Cargo.lock` change, and ignore edits to unrelated files like `flake.nix` or `README.md`.

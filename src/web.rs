@@ -265,7 +265,18 @@ mod tests {
                         let _ = reply.send(queue.take_by_id(id).is_some());
                     }
                     PlayerCommand::ClearQueue => queue.clear(),
+                    PlayerCommand::EnqueueItems { items } => queue.push_back_items(items),
+                    PlayerCommand::EnqueueFront { items } => queue.push_front_items(items),
+                    PlayerCommand::PlayItemsNow { items } => {
+                        let _ = items;
+                    }
                     PlayerCommand::PlayPause
+                    | PlayerCommand::SetPaused(_)
+                    | PlayerCommand::Seek(_)
+                    | PlayerCommand::SetVolume(_)
+                    | PlayerCommand::AdjustVolume(_)
+                    | PlayerCommand::SetMuted(_)
+                    | PlayerCommand::SetJellyfinConnected(_)
                     | PlayerCommand::Skip
                     | PlayerCommand::ToggleFullscreen
                     | PlayerCommand::Stop => {}

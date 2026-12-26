@@ -7,6 +7,7 @@ pub enum VideoSource {
     YouTube,
     Twitch,
     DirectVideo,
+    Jellyfin,
 }
 
 /// Validates an HTTP(S) URL and classifies it into YouTube, Twitch, or DirectVideo.

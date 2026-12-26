@@ -45,8 +45,15 @@
       window.__playerError = null;
       const params = new URLSearchParams(window.location.search);
       const src = params.get("src");
+      const title = params.get("title");
+      const startParam = params.get("start");
+      const sub = params.get("sub");
       const video = document.getElementById("player");
       const overlay = document.getElementById("error-overlay");
+
+      if (title) {
+        document.title = title;
+      }
 
       const showError = (msg) => {
         window.__playerError = msg;
@@ -57,6 +64,27 @@
       if (!src) {
         showError("Missing 'src' query parameter");
         return;
+      }
+
+      if (sub) {
+        video.crossOrigin = "anonymous";
+        const track = document.createElement("track");
+        track.kind = "subtitles";
+        track.label = "Subtitles";
+        track.default = true;
+        track.src = sub;
+        video.appendChild(track);
+      }
+
+      const startSecs = startParam ? parseFloat(startParam) : 0;
+      if (Number.isFinite(startSecs) && startSecs > 0) {
+        const seekOnLoad = () => {
+          video.removeEventListener("loadedmetadata", seekOnLoad);
+          try {
+            video.currentTime = startSecs;
+          } catch (_) {}
+        };
+        video.addEventListener("loadedmetadata", seekOnLoad);
       }
 
       video.addEventListener("error", () => {

@@ -8,12 +8,27 @@ use uuid::Uuid;
 use crate::source::{classify_url, VideoSource};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JellyfinItemMeta {
+    pub item_id: String,
+    pub media_source_id: Option<String>,
+    pub play_session_id: String,
+    pub play_method: String,
+    pub start_position_ticks: i64,
+    #[serde(skip_serializing, default)]
+    pub stream_url: String,
+    #[serde(skip_serializing, default)]
+    pub subtitle_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QueueItem {
     pub id: Uuid,
     pub url: String,
     pub title: Option<String>,
     pub source: VideoSource,
     pub added_at_epoch_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jellyfin: Option<JellyfinItemMeta>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -34,6 +49,8 @@ pub struct PlaybackStatus {
     pub duration_secs: Option<f64>,
     pub is_fullscreen: bool,
     pub cdp_connected: bool,
+    pub jellyfin_enabled: bool,
+    pub jellyfin_connected: bool,
     pub error: Option<String>,
 }
 
@@ -46,9 +63,36 @@ impl Default for PlaybackStatus {
             duration_secs: None,
             is_fullscreen: false,
             cdp_connected: false,
+            jellyfin_enabled: false,
+            jellyfin_connected: false,
             error: None,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum JellyfinPlaybackEvent {
+    Started {
+        meta: JellyfinItemMeta,
+        position_ticks: i64,
+        is_paused: bool,
+        is_muted: bool,
+        volume_level: u8,
+    },
+    Progress {
+        meta: JellyfinItemMeta,
+        position_ticks: i64,
+        is_paused: bool,
+        is_muted: bool,
+        volume_level: u8,
+    },
+    Stopped {
+        meta: JellyfinItemMeta,
+        position_ticks: i64,
+        is_paused: bool,
+        is_muted: bool,
+        volume_level: u8,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -64,6 +108,15 @@ pub enum PlayerCommand {
         title: Option<String>,
         reply: oneshot::Sender<Result<QueueItem, String>>,
     },
+    EnqueueItems {
+        items: Vec<QueueItem>,
+    },
+    EnqueueFront {
+        items: Vec<QueueItem>,
+    },
+    PlayItemsNow {
+        items: Vec<QueueItem>,
+    },
     Remove {
         id: Uuid,
         reply: oneshot::Sender<bool>,
@@ -78,6 +131,12 @@ pub enum PlayerCommand {
         reply: oneshot::Sender<bool>,
     },
     PlayPause,
+    SetPaused(bool),
+    Seek(f64),
+    SetVolume(u8),
+    AdjustVolume(i8),
+    SetMuted(Option<bool>),
+    SetJellyfinConnected(bool),
     Skip,
     ToggleFullscreen,
     Stop,
@@ -107,9 +166,20 @@ impl QueueState {
             title,
             source,
             added_at_epoch_ms,
+            jellyfin: None,
         };
         self.items.push_back(item.clone());
         Ok(item)
+    }
+
+    pub fn push_back_items(&mut self, items: Vec<QueueItem>) {
+        self.items.extend(items);
+    }
+
+    pub fn push_front_items(&mut self, items: Vec<QueueItem>) {
+        for item in items.into_iter().rev() {
+            self.items.push_front(item);
+        }
     }
 
     pub fn remove(&mut self, id: Uuid) -> bool {
@@ -210,5 +280,29 @@ mod tests {
 
         q.clear();
         assert!(q.items().is_empty());
+    }
+
+    #[test]
+    fn push_front_and_back_preserve_batch_order() {
+        let mk = |label: &str| QueueItem {
+            id: Uuid::new_v4(),
+            url: format!("https://example.com/{label}.mp4"),
+            title: Some(label.to_string()),
+            source: VideoSource::DirectVideo,
+            added_at_epoch_ms: 0,
+            jellyfin: None,
+        };
+
+        let mut q = QueueState::default();
+        let a = mk("a");
+        let b = mk("b");
+        let c = mk("c");
+        let d = mk("d");
+
+        q.push_back_items(vec![a.clone(), b.clone()]);
+        q.push_front_items(vec![c.clone(), d.clone()]);
+
+        let ids: Vec<Uuid> = q.items().into_iter().map(|i| i.id).collect();
+        assert_eq!(ids, vec![c.id, d.id, a.id, b.id]);
     }
 }

@@ -20,6 +20,7 @@
       --yt: #ef4444;
       --tw: #a855f7;
       --dv: #38bdf8;
+      --jf: #00a4dc;
     }
 
     * { box-sizing: border-box; }
@@ -79,6 +80,7 @@
     .badge.yt { color: #fca5a5; border-color: rgba(239,68,68,0.45); }
     .badge.tw { color: #d8b4fe; border-color: rgba(168,85,247,0.45); }
     .badge.dv { color: #7dd3fc; border-color: rgba(56,189,248,0.45); }
+    .badge.jf { color: #7dd3fc; border-color: rgba(0,164,220,0.5); }
 
     .dot {
       width: 8px;
@@ -319,6 +321,7 @@
       <h1>view-server</h1>
       <div class="badges">
         <span id="cdp-badge" class="badge bad"><span class="dot"></span>CDP disconnected</span>
+        <span id="jf-badge" class="badge bad" style="display: none;"><span class="dot"></span>Jellyfin disconnected</span>
         <span id="ws-badge" class="badge bad"><span class="dot"></span>WS connecting</span>
       </div>
     </header>
@@ -393,6 +396,7 @@
       const sourceLabel = (s) => {
         if (s === "you_tube") return ["YouTube", "yt"];
         if (s === "twitch") return ["Twitch", "tw"];
+        if (s === "jellyfin") return ["Jellyfin", "jf"];
         return ["Direct", "dv"];
       };
 
@@ -430,6 +434,15 @@
         cdpBadge.className = "badge " + (status.cdp_connected ? "ok" : "bad");
         cdpBadge.innerHTML = `<span class="dot"></span>${status.cdp_connected ? "CDP connected" : "CDP disconnected"}`;
         $("cdp-hint").style.display = status.cdp_connected ? "none" : "block";
+
+        const jfBadge = $("jf-badge");
+        if (status.jellyfin_enabled) {
+          jfBadge.style.display = "inline-flex";
+          jfBadge.className = "badge " + (status.jellyfin_connected ? "ok" : "bad");
+          jfBadge.innerHTML = `<span class="dot"></span>${status.jellyfin_connected ? "Jellyfin connected" : "Jellyfin disconnected"}`;
+        } else {
+          jfBadge.style.display = "none";
+        }
 
         $("phase-badge").textContent = status.phase;
         $("fs-badge").style.display = status.is_fullscreen ? "inline-flex" : "none";
