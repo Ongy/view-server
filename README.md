@@ -61,7 +61,10 @@ Then open `http://localhost:3000` (or `http://<server-ip>:3000` from another dev
 
 ## Tests & Lint
 
+`flake.nix` uses [`crane`](https://github.com/ipetkov/crane) (`buildDepsOnly` + `buildPackage`) with `lib.fileset` source filtering, so `nix build`, `nix run`, and `nix flake check` reuse cached dependency artifacts unless `Cargo.toml` or `Cargo.lock` change, and ignore edits to unrelated files like `flake.nix` or `README.md`.
+
 ```bash
+nix flake check
 nix develop --command cargo test
 nix develop --command cargo clippy --all-targets
 ```

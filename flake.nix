@@ -3,9 +3,10 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    crane.url = "github:ipetkov/crane";
   };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, crane }:
     let
       supportedSystems = [
         "x86_64-linux"
@@ -14,20 +15,34 @@
         "aarch64-darwin"
       ];
       forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
-    in
-    {
-      packages = forAllSystems (system:
+
+      mkProject = system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          viewServer = pkgs.rustPlatform.buildRustPackage {
-            pname = "view-server";
-            version = "0.1.0";
-            src = ./.;
-            cargoLock.lockFile = ./Cargo.lock;
+          craneLib = crane.mkLib pkgs;
+
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              (craneLib.fileset.commonCargoSources ./.)
+              ./static
+            ];
+          };
+
+          commonArgs = {
+            inherit src;
+            strictDeps = true;
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = [ pkgs.openssl ];
-            meta.mainProgram = "view-server";
           };
+
+          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+
+          viewServer = craneLib.buildPackage (commonArgs // {
+            inherit cargoArtifacts;
+            meta.mainProgram = "view-server";
+          });
+
           manualTest = pkgs.writeShellApplication {
             name = "view-server-manual-test";
             runtimeInputs = [
@@ -52,41 +67,60 @@
           };
         in
         {
-          default = viewServer;
-          view-server = viewServer;
-          manual-test = manualTest;
+          inherit pkgs craneLib commonArgs cargoArtifacts viewServer manualTest;
+        };
+    in
+    {
+      packages = forAllSystems (system:
+        let
+          p = mkProject system;
+        in
+        {
+          default = p.viewServer;
+          view-server = p.viewServer;
+          manual-test = p.manualTest;
         });
 
-      apps = forAllSystems (system: {
-        default = {
-          type = "app";
-          program = "${self.packages.${system}.default}/bin/view-server";
-          meta.description = "Run view-server";
-        };
-        manual-test = {
-          type = "app";
-          program = "${self.packages.${system}.manual-test}/bin/view-server-manual-test";
-          meta.description = "Run view-server with debug logging against an already-running Chromium CDP endpoint";
-        };
-      });
+      apps = forAllSystems (system:
+        let
+          p = mkProject system;
+        in
+        {
+          default = {
+            type = "app";
+            program = "${p.viewServer}/bin/view-server";
+            meta.description = "Run view-server";
+          };
+          manual-test = {
+            type = "app";
+            program = "${p.manualTest}/bin/view-server-manual-test";
+            meta.description = "Run view-server with debug logging against an already-running Chromium CDP endpoint";
+          };
+        });
+
+      checks = forAllSystems (system:
+        let
+          p = mkProject system;
+        in
+        {
+          view-server = p.viewServer;
+          clippy = p.craneLib.cargoClippy (p.commonArgs // {
+            inherit (p) cargoArtifacts;
+            cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+          });
+        });
 
       devShells = forAllSystems (system:
         let
-          pkgs = nixpkgs.legacyPackages.${system};
+          p = mkProject system;
         in
         {
-          default = pkgs.mkShell {
-            packages = with pkgs; [
-              rustc
-              cargo
-              clippy
-              rustfmt
-              rust-analyzer
-              pkg-config
-              openssl
+          default = p.craneLib.devShell {
+            checks = self.checks.${system};
+            packages = [
+              p.pkgs.rust-analyzer
             ];
-
-            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+            RUST_SRC_PATH = "${p.pkgs.rustPlatform.rustLibSrc}";
           };
         });
     };
