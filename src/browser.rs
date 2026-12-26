@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
-use url::form_urlencoded;
+use url::{form_urlencoded, Url};
 
 use crate::queue::{
     AppSnapshot, PlaybackPhase, PlaybackStatus, PlayerCommand, QueueItem, QueueState,
@@ -46,6 +47,7 @@ struct PollTelemetry {
 
 pub struct BrowserController {
     cdp_url: String,
+    devtools_active_port: Option<PathBuf>,
     local_player_base_url: String,
     browser: Option<Browser>,
     handler_task: Option<JoinHandle<()>>,
@@ -54,9 +56,14 @@ pub struct BrowserController {
 }
 
 impl BrowserController {
-    pub fn new(cdp_url: String, local_player_base_url: String) -> Self {
+    pub fn new(
+        cdp_url: String,
+        devtools_active_port: Option<PathBuf>,
+        local_player_base_url: String,
+    ) -> Self {
         Self {
             cdp_url,
+            devtools_active_port,
             local_player_base_url: local_player_base_url.trim_end_matches('/').to_string(),
             browser: None,
             handler_task: None,
@@ -84,29 +91,91 @@ impl BrowserController {
         }
         self.mark_disconnected();
 
-        let (browser, mut handler) = Browser::connect(&self.cdp_url)
-            .await
-            .with_context(|| format!("Failed to connect to Chrome CDP at {}", self.cdp_url))?;
+        let (active_url, (browser, mut handler)) = if self.devtools_active_port.is_some() {
+            let Some((ws_url, path)) = resolve_ws_from_active_port(
+                &self.cdp_url,
+                self.devtools_active_port.as_deref(),
+                &[],
+            )?
+            else {
+                return Err(anyhow!("Could not resolve WebSocket URL from DevToolsActivePort"));
+            };
+            info!(
+                active_port_file = %path.display(),
+                ws_url = %ws_url,
+                "Connecting via DevToolsActivePort (if Chrome shows an Allow Remote Debugging dialog, approve it)"
+            );
+            let pair = Browser::connect(&ws_url).await.with_context(|| {
+                format!(
+                    "Failed to connect to Chrome CDP via DevToolsActivePort {} ({ws_url})",
+                    path.display()
+                )
+            })?;
+            (ws_url, pair)
+        } else {
+            match Browser::connect(&self.cdp_url).await {
+                Ok(pair) => (self.cdp_url.clone(), pair),
+                Err(direct_err) if self.cdp_url.starts_with("http") => {
+                    let candidates = default_devtools_active_port_candidates();
+                    match resolve_ws_from_active_port(&self.cdp_url, None, &candidates) {
+                        Ok(Some((ws_url, path))) => {
+                            info!(
+                                cdp_url = %self.cdp_url,
+                                active_port_file = %path.display(),
+                                ws_url = %ws_url,
+                                "HTTP discovery failed ({direct_err}); connecting via DevToolsActivePort (if Chrome shows an Allow Remote Debugging dialog, approve it)"
+                            );
+                            let pair = Browser::connect(&ws_url).await.with_context(|| {
+                                format!(
+                                    "Failed to connect to Chrome CDP at {} (HTTP error: {direct_err}) and via DevToolsActivePort {} ({ws_url})",
+                                    self.cdp_url,
+                                    path.display()
+                                )
+                            })?;
+                            (ws_url, pair)
+                        }
+                        Ok(None) => {
+                            return Err(direct_err).with_context(|| {
+                                format!("Failed to connect to Chrome CDP at {}", self.cdp_url)
+                            });
+                        }
+                        Err(fallback_err) => {
+                            return Err(direct_err).with_context(|| {
+                                format!(
+                                    "Failed to connect to Chrome CDP at {} (DevToolsActivePort fallback error: {fallback_err:#})",
+                                    self.cdp_url
+                                )
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("Failed to connect to Chrome CDP at {}", self.cdp_url)
+                    });
+                }
+            }
+        };
 
         let connected_flag = Arc::new(AtomicBool::new(true));
         let task_flag = Arc::clone(&connected_flag);
-        let cdp_url = self.cdp_url.clone();
+        let log_url = active_url.clone();
 
         let handler_task = tokio::spawn(async move {
             while let Some(event) = handler.next().await {
                 if let Err(err) = event {
-                    warn!(cdp_url = %cdp_url, error = %err, "CDP handler error; marking disconnected");
+                    warn!(cdp_url = %log_url, error = %err, "CDP handler error; marking disconnected");
                     break;
                 }
             }
             task_flag.store(false, Ordering::SeqCst);
-            info!(cdp_url = %cdp_url, "CDP handler stream ended");
+            info!(cdp_url = %log_url, "CDP handler stream ended");
         });
 
         self.connected_flag = connected_flag;
         self.browser = Some(browser);
         self.handler_task = Some(handler_task);
-        info!(cdp_url = %self.cdp_url, "Connected to Chrome CDP");
+        info!(cdp_url = %active_url, "Connected to Chrome CDP");
         Ok(())
     }
 
@@ -479,21 +548,126 @@ fn telemetry_script(source: VideoSource) -> &'static str {
     }
 }
 
+fn parse_devtools_active_port(contents: &str) -> Result<(u16, String)> {
+    let mut lines = contents.lines();
+    let port_line = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("DevToolsActivePort is missing port on line 1"))?;
+    let port: u16 = port_line
+        .parse()
+        .with_context(|| format!("Invalid port '{port_line}' in DevToolsActivePort"))?;
+
+    let ws_path = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("DevToolsActivePort is missing WebSocket path on line 2"))?;
+    if !ws_path.starts_with('/') {
+        return Err(anyhow!(
+            "Invalid WebSocket path '{ws_path}' in DevToolsActivePort (expected leading '/')"
+        ));
+    }
+
+    Ok((port, ws_path.to_string()))
+}
+
+fn default_devtools_active_port_candidates() -> Vec<PathBuf> {
+    let config_root = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+
+    let Some(root) = config_root else {
+        return Vec::new();
+    };
+
+    [
+        "google-chrome",
+        "google-chrome-beta",
+        "google-chrome-unstable",
+        "chromium",
+        "BraveSoftware/Brave-Browser",
+        "vivaldi",
+        "microsoft-edge",
+    ]
+    .into_iter()
+    .map(|dir| root.join(dir).join("DevToolsActivePort"))
+    .collect()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+fn resolve_ws_from_active_port(
+    cdp_url: &str,
+    explicit_path: Option<&Path>,
+    candidates: &[PathBuf],
+) -> Result<Option<(String, PathBuf)>> {
+    if let Some(path) = explicit_path {
+        let contents = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read DevToolsActivePort at {}", path.display()))?;
+        let (port, ws_path) = parse_devtools_active_port(&contents)
+            .with_context(|| format!("Failed to parse {}", path.display()))?;
+        let host = Url::parse(cdp_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        return Ok(Some((format!("ws://{host}:{port}{ws_path}"), path.to_path_buf())));
+    }
+
+    let Ok(parsed) = Url::parse(cdp_url) else {
+        return Ok(None);
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Ok(None);
+    }
+    let Some(host) = parsed.host_str() else {
+        return Ok(None);
+    };
+    if !is_loopback_host(host) {
+        return Ok(None);
+    }
+    let Some(target_port) = parsed.port_or_known_default() else {
+        return Ok(None);
+    };
+
+    for candidate in candidates {
+        let Ok(contents) = std::fs::read_to_string(candidate) else {
+            continue;
+        };
+        let Ok((port, ws_path)) = parse_devtools_active_port(&contents) else {
+            continue;
+        };
+        if port == target_port {
+            return Ok(Some((
+                format!("ws://{host}:{port}{ws_path}"),
+                candidate.clone(),
+            )));
+        }
+    }
+
+    Ok(None)
+}
+
 pub fn spawn_controller(
     cdp_url: String,
+    devtools_active_port: Option<PathBuf>,
     local_player_base_url: String,
     mut cmd_rx: mpsc::Receiver<PlayerCommand>,
     snapshot_tx: watch::Sender<AppSnapshot>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut queue = QueueState::default();
-        let mut browser = BrowserController::new(cdp_url, local_player_base_url);
+        let mut browser = BrowserController::new(cdp_url, devtools_active_port, local_player_base_url);
         let mut status = PlaybackStatus::default();
         let mut item_started_at: Option<Instant> = None;
 
         // Initial connection attempt (non-fatal if browser isn't up yet).
         if let Err(err) = browser.ensure_connected().await {
-            warn!(error = %err, "Initial CDP connection failed; will retry in background");
+            warn!(error = format!("{err:#}"), "Initial CDP connection failed; will retry in background");
         }
         status.cdp_connected = browser.is_connected();
         publish(&snapshot_tx, &status, &queue);
@@ -675,7 +849,7 @@ pub fn spawn_controller(
                                 publish(&snapshot_tx, &status, &queue);
                             }
                             Err(err) => {
-                                debug!(error = %err, "CDP reconnect attempt failed");
+                                debug!(error = format!("{err:#}"), "CDP reconnect attempt failed");
                                 if status.cdp_connected {
                                     status.cdp_connected = false;
                                     publish(&snapshot_tx, &status, &queue);
@@ -708,9 +882,9 @@ async fn start_item(
             status.cdp_connected = browser.is_connected();
         }
         Err(err) => {
-            warn!(id = %item.id, error = %err, "Failed to start playback");
+            warn!(id = %item.id, error = format!("{err:#}"), "Failed to start playback");
             status.phase = PlaybackPhase::Error;
-            status.error = Some(err.to_string());
+            status.error = Some(format!("{err:#}"));
             status.cdp_connected = browser.is_connected();
         }
     }
@@ -738,4 +912,83 @@ fn publish(tx: &watch::Sender<AppSnapshot>, status: &PlaybackStatus, queue: &Que
         status: status.clone(),
         queue: queue.items(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn write_temp_active_port(contents: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("view-server-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("DevToolsActivePort");
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn parses_valid_devtools_active_port() {
+        let (port, path) =
+            parse_devtools_active_port("9222\n/devtools/browser/abc-123\n").unwrap();
+        assert_eq!(port, 9222);
+        assert_eq!(path, "/devtools/browser/abc-123");
+
+        let (port, path) =
+            parse_devtools_active_port("45678\r\n/devtools/browser/def-456\r\n").unwrap();
+        assert_eq!(port, 45678);
+        assert_eq!(path, "/devtools/browser/def-456");
+    }
+
+    #[test]
+    fn rejects_invalid_devtools_active_port() {
+        assert!(parse_devtools_active_port("").is_err());
+        assert!(parse_devtools_active_port("9222").is_err());
+        assert!(parse_devtools_active_port("notaport\n/devtools/browser/abc").is_err());
+        assert!(parse_devtools_active_port("9222\ndevtools/browser/abc").is_err());
+    }
+
+    #[test]
+    fn resolves_explicit_and_matching_loopback_active_port() {
+        let explicit = write_temp_active_port("9333\n/devtools/browser/explicit-id");
+        let resolved = resolve_ws_from_active_port(
+            "http://127.0.0.1:9222",
+            Some(&explicit),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            resolved.0,
+            "ws://127.0.0.1:9333/devtools/browser/explicit-id"
+        );
+        assert_eq!(resolved.1, explicit);
+
+        let wrong_port = write_temp_active_port("9444\n/devtools/browser/wrong");
+        let matching_port = write_temp_active_port("9222\n/devtools/browser/match");
+        let candidates = vec![wrong_port.clone(), matching_port.clone()];
+
+        let matched =
+            resolve_ws_from_active_port("http://127.0.0.1:9222", None, &candidates)
+                .unwrap()
+                .unwrap();
+        assert_eq!(matched.0, "ws://127.0.0.1:9222/devtools/browser/match");
+        assert_eq!(matched.1, matching_port);
+
+        // Non-loopback URLs must not read local DevToolsActivePort automatically.
+        let remote =
+            resolve_ws_from_active_port("http://192.168.1.50:9222", None, &candidates).unwrap();
+        assert!(remote.is_none());
+
+        // Mismatched port returns None.
+        let mismatch =
+            resolve_ws_from_active_port("http://localhost:9999", None, &candidates).unwrap();
+        assert!(mismatch.is_none());
+
+        for p in [explicit, wrong_port, matching_port] {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
 }

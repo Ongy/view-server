@@ -14,7 +14,7 @@ Assuming Chrome/Chromium is already running with remote debugging enabled (see f
 nix run .#manual-test
 ```
 
-This does not launch or download Chromium; it prints the UI/CDP URLs, enables debug logging for `view_server`, warns if the CDP endpoint isn't reachable yet, and runs `view-server` (which auto-reconnects).
+This does not launch or download Chromium; it prints the UI/CDP URLs, enables debug logging for `view_server`, and runs `view-server` (which auto-reconnects).
 
 Optional environment variables and forwarded flags:
 - `BIND_ADDR` (default `127.0.0.1:3000`)
@@ -24,9 +24,11 @@ Optional environment variables and forwarded flags:
 
 ## Running `view-server` Separately
 
-### 1. Start Chrome/Chromium with Remote Debugging
+### 1. Enable Chrome/Chromium Remote Debugging
 
-Launch Chrome or Chromium on the same host with CDP and autoplay enabled:
+You can either:
+- Enable remote debugging in `chrome://inspect/#remote-debugging` (modern Chrome/Chromium exposes a WebSocket endpoint via `DevToolsActivePort` and returns `404` on HTTP `/json/version` — `view-server` automatically detects matching loopback `DevToolsActivePort` files under `~/.config`, or you can pass `--devtools-active-port /path/to/DevToolsActivePort`). Approve Chrome's "Allow Remote Debugging" prompt when `view-server` connects.
+- Or launch Chrome/Chromium with CDP and autoplay flags:
 
 ```bash
 chromium \
@@ -55,6 +57,7 @@ cargo run -- --bind 0.0.0.0:3000 --cdp-url http://127.0.0.1:9222
 Environment variables are also supported:
 - `BIND_ADDR` (default `0.0.0.0:3000`)
 - `CDP_URL` (default `http://127.0.0.1:9222`)
+- `DEVTOOLS_ACTIVE_PORT` (optional explicit path to `DevToolsActivePort`)
 - `PLAYER_BASE_URL` (default `http://127.0.0.1:<bind_port>`)
 
 Then open `http://localhost:3000` (or `http://<server-ip>:3000` from another device on your LAN).

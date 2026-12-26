@@ -47,17 +47,11 @@
             name = "view-server-manual-test";
             runtimeInputs = [
               viewServer
-              pkgs.curl
             ];
             text = ''
               CDP_URL="''${CDP_URL:-http://127.0.0.1:9222}"
               BIND_ADDR="''${BIND_ADDR:-127.0.0.1:3000}"
               export RUST_LOG="''${RUST_LOG:-view_server=debug,chromiumoxide=warn}"
-
-              if ! curl -fsS "''${CDP_URL%/}/json/version" >/dev/null 2>&1; then
-                echo "Warning: CDP endpoint ''${CDP_URL} is not reachable yet." >&2
-                echo "Start Chromium with: chromium --remote-debugging-port=9222 --autoplay-policy=no-user-gesture-required" >&2
-              fi
 
               echo "Web UI:       http://''${BIND_ADDR}"
               echo "CDP endpoint: ''${CDP_URL}"
