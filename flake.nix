@@ -33,52 +33,21 @@
             runtimeInputs = [
               viewServer
               pkgs.curl
-            ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.chromium ];
+            ];
             text = ''
-              CDP_PORT="''${CDP_PORT:-9222}"
+              CDP_URL="''${CDP_URL:-http://127.0.0.1:9222}"
               BIND_ADDR="''${BIND_ADDR:-127.0.0.1:3000}"
-              CHROME_BIN="''${CHROME_BIN:-chromium}"
-              PROFILE_DIR="''${VIEW_SERVER_PROFILE:-}"
+              export RUST_LOG="''${RUST_LOG:-view_server=debug,chromiumoxide=warn}"
 
-              CLEANUP_PROFILE=0
-              if [[ -z "$PROFILE_DIR" ]]; then
-                PROFILE_DIR="$(mktemp -d -t view-server-profile.XXXXXX)"
-                CLEANUP_PROFILE=1
+              if ! curl -fsS "''${CDP_URL%/}/json/version" >/dev/null 2>&1; then
+                echo "Warning: CDP endpoint ''${CDP_URL} is not reachable yet." >&2
+                echo "Start Chromium with: chromium --remote-debugging-port=9222 --autoplay-policy=no-user-gesture-required" >&2
               fi
 
-              CHROME_PID=""
-              cleanup() {
-                if [[ -n "$CHROME_PID" ]]; then
-                  kill "$CHROME_PID" 2>/dev/null || true
-                  wait "$CHROME_PID" 2>/dev/null || true
-                fi
-                if [[ "$CLEANUP_PROFILE" -eq 1 && -d "$PROFILE_DIR" ]]; then
-                  rm -rf "$PROFILE_DIR"
-                fi
-              }
-              trap cleanup EXIT INT TERM
-
-              "$CHROME_BIN" \
-                --remote-debugging-port="$CDP_PORT" \
-                --remote-allow-origins='*' \
-                --autoplay-policy=no-user-gesture-required \
-                --no-first-run \
-                --no-default-browser-check \
-                --user-data-dir="$PROFILE_DIR" \
-                "about:blank" &
-              CHROME_PID=$!
-
-              for _ in $(seq 1 20); do
-                if curl -fsS "http://127.0.0.1:''${CDP_PORT}/json/version" >/dev/null 2>&1; then
-                  break
-                fi
-                sleep 0.5
-              done
-
               echo "Web UI:       http://''${BIND_ADDR}"
-              echo "CDP endpoint: http://127.0.0.1:''${CDP_PORT}"
+              echo "CDP endpoint: ''${CDP_URL}"
 
-              view-server --bind "$BIND_ADDR" --cdp-url "http://127.0.0.1:''${CDP_PORT}" "$@"
+              exec view-server --bind "$BIND_ADDR" --cdp-url "$CDP_URL" "$@"
             '';
           };
         in
@@ -97,7 +66,7 @@
         manual-test = {
           type = "app";
           program = "${self.packages.${system}.manual-test}/bin/view-server-manual-test";
-          meta.description = "Launch Chromium with CDP enabled and run view-server for manual testing";
+          meta.description = "Run view-server with debug logging against an already-running Chromium CDP endpoint";
         };
       });
 

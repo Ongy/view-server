@@ -8,17 +8,18 @@ Small Rust web server that hosts a live video view-queue UI and plays queued ite
 
 ## Quick Manual Test (`nix run`)
 
-Launch Chromium with remote debugging enabled alongside `view-server` in one command (stops Chromium and cleans up temporary profile on Ctrl-C):
+Assuming Chrome/Chromium is already running with remote debugging enabled (see flags below), run:
 
 ```bash
 nix run .#manual-test
 ```
 
+This does not launch or download Chromium; it prints the UI/CDP URLs, enables debug logging for `view_server`, warns if the CDP endpoint isn't reachable yet, and runs `view-server` (which auto-reconnects).
+
 Optional environment variables and forwarded flags:
 - `BIND_ADDR` (default `127.0.0.1:3000`)
-- `CDP_PORT` (default `9222`)
-- `VIEW_SERVER_PROFILE` (persistent profile directory; defaults to a temporary directory cleaned up on exit)
-- `CHROME_BIN` (default `chromium`)
+- `CDP_URL` (default `http://127.0.0.1:9222`)
+- `RUST_LOG` (default `view_server=debug,chromiumoxide=warn`)
 - Extra CLI arguments can be forwarded after `--`, e.g. `nix run .#manual-test -- --player-base-url http://127.0.0.1:3000`.
 
 ## Running `view-server` Separately
