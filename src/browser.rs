@@ -70,6 +70,35 @@ fn is_host_or_subdomain(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{domain}"))
 }
 
+fn extract_youtube_video_id(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|it| it.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+
+    if host == "youtu.be" {
+        segments.first().and_then(|s| non_empty_trimmed(s))
+    } else if is_host_or_subdomain(&host, "youtube.com") {
+        if parsed.path() == "/watch" {
+            parsed
+                .query_pairs()
+                .find(|(k, _)| k == "v")
+                .and_then(|(_, v)| non_empty_trimmed(&v))
+        } else if segments.len() >= 2 && matches!(segments[0], "shorts" | "live") {
+            non_empty_trimmed(segments[1])
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 fn hosts_match_local(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || (is_loopback_host(a) && is_loopback_host(b))
 }
@@ -288,6 +317,10 @@ struct PollTelemetry {
     paused: bool,
     #[serde(default)]
     ended: bool,
+    #[serde(default)]
+    yt_ended: bool,
+    #[serde(default)]
+    page_url: Option<String>,
     current_time: Option<f64>,
     duration: Option<f64>,
     #[serde(default)]
@@ -1151,9 +1184,35 @@ fn telemetry_script(source: VideoSource) -> &'static str {
     match source {
         VideoSource::YouTube => {
             r#"(() => {
+                // Keep YouTube autoplay-next disabled on both newly opened and adopted tabs.
+                const autonavToggle = document.querySelector(
+                    '.ytp-autonav-toggle-button[aria-checked="true"], button[data-tooltip-target-id="ytp-autonav-toggle-button"][aria-checked="true"]'
+                );
+                if (autonavToggle) {
+                    const btn = autonavToggle.closest('button') || autonavToggle;
+                    btn.click();
+                }
+                const cancelBtn = document.querySelector('.ytp-autonav-endscreen-upnext-cancel-button');
+                if (cancelBtn && cancelBtn.offsetParent !== null) {
+                    cancelBtn.click();
+                }
+
                 const player = document.querySelector('#movie_player');
                 const v = (player && player.querySelector('video')) || document.querySelector('video');
                 const isAd = Boolean(document.querySelector('#movie_player.ad-showing'));
+                const playerState = player && typeof player.getPlayerState === 'function' ? player.getPlayerState() : null;
+                const countdown = document.querySelector('.ytp-autonav-endscreen-countdown-overlay');
+                const countdownVisible = Boolean(
+                    countdown &&
+                    countdown.offsetParent !== null &&
+                    countdown.getBoundingClientRect().width > 0
+                );
+                const ytEnded = Boolean(
+                    (v && v.ended) ||
+                    playerState === 0 ||
+                    (player && player.classList.contains('ended-mode')) ||
+                    countdownVisible
+                );
                 const winW = window.innerWidth;
                 const winH = window.innerHeight;
                 const pr = player ? player.getBoundingClientRect() : { width: 0, height: 0 };
@@ -1172,6 +1231,8 @@ fn telemetry_script(source: VideoSource) -> &'static str {
                     hasVideo: Boolean(v),
                     paused: v ? v.paused : false,
                     ended: v ? v.ended : false,
+                    ytEnded,
+                    pageUrl: window.location.href || null,
                     currentTime: v && Number.isFinite(v.currentTime) ? v.currentTime : null,
                     duration: v && Number.isFinite(v.duration) ? v.duration : null,
                     isFullscreen,
@@ -1353,6 +1414,7 @@ pub fn spawn_controller(
         let mut item_started_at: Option<Instant> = None;
         let mut fullscreen_achieved = false;
         let mut fullscreen_attempts: u32 = 0;
+        let mut expected_yt_video_seen = false;
         let mut adoption_attempted = false;
         let mut jf_tracking: Option<JellyfinTracking> = None;
 
@@ -1368,6 +1430,7 @@ pub fn spawn_controller(
             &mut status,
             &mut item_started_at,
             &mut fullscreen_achieved,
+            &mut expected_yt_video_seen,
         )
         .await;
         publish(&snapshot_tx, &status, &queue);
@@ -1394,7 +1457,7 @@ pub fn spawn_controller(
                             let _ = reply.send(res);
                             if should_autostart {
                                 if let Some(next) = queue.take_next() {
-                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx, next).await;
+                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut expected_yt_video_seen, &mut jf_tracking, &jellyfin_event_tx, next).await;
                                 }
                             }
                             publish(&snapshot_tx, &status, &queue);
@@ -1406,7 +1469,7 @@ pub fn spawn_controller(
                             queue.push_back_items(items);
                             if should_autostart {
                                 if let Some(next) = queue.take_next() {
-                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx, next).await;
+                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut expected_yt_video_seen, &mut jf_tracking, &jellyfin_event_tx, next).await;
                                 }
                             }
                             publish(&snapshot_tx, &status, &queue);
@@ -1418,7 +1481,7 @@ pub fn spawn_controller(
                             queue.push_front_items(items);
                             if should_autostart {
                                 if let Some(next) = queue.take_next() {
-                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx, next).await;
+                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut expected_yt_video_seen, &mut jf_tracking, &jellyfin_event_tx, next).await;
                                 }
                             }
                             publish(&snapshot_tx, &status, &queue);
@@ -1427,7 +1490,7 @@ pub fn spawn_controller(
                             if !items.is_empty() {
                                 queue.push_front_items(items);
                                 if let Some(next) = queue.take_next() {
-                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx, next).await;
+                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut expected_yt_video_seen, &mut jf_tracking, &jellyfin_event_tx, next).await;
                                 }
                                 publish(&snapshot_tx, &status, &queue);
                             }
@@ -1445,7 +1508,7 @@ pub fn spawn_controller(
                         PlayerCommand::PlayNow { id, reply } => {
                             if let Some(item) = queue.take_by_id(id) {
                                 let _ = reply.send(true);
-                                start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx, item).await;
+                                start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut expected_yt_video_seen, &mut jf_tracking, &jellyfin_event_tx, item).await;
                             } else {
                                 let _ = reply.send(false);
                             }
@@ -1507,9 +1570,9 @@ pub fn spawn_controller(
                         }
                         PlayerCommand::Skip => {
                             if let Some(next) = queue.take_next() {
-                                start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx, next).await;
+                                start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut expected_yt_video_seen, &mut jf_tracking, &jellyfin_event_tx, next).await;
                             } else {
-                                stop_playback(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx).await;
+                                stop_playback(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut expected_yt_video_seen, &mut jf_tracking, &jellyfin_event_tx).await;
                             }
                             publish(&snapshot_tx, &status, &queue);
                         }
@@ -1529,7 +1592,7 @@ pub fn spawn_controller(
                             publish(&snapshot_tx, &status, &queue);
                         }
                         PlayerCommand::Stop => {
-                            stop_playback(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx).await;
+                            stop_playback(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut expected_yt_video_seen, &mut jf_tracking, &jellyfin_event_tx).await;
                             publish(&snapshot_tx, &status, &queue);
                         }
                         PlayerCommand::ClearQueue => {
@@ -1645,13 +1708,50 @@ pub fn spawn_controller(
                                 }
                             }
 
-                            // Auto-advance once the video finishes (ignoring YouTube ads & initial load grace).
-                            if elapsed >= LOAD_GRACE_PERIOD && telemetry.ended && !telemetry.is_ad {
-                                info!(id = %current.id, "Current video ended; advancing queue");
+                            // Track YouTube video ID transitions to catch autoplay-next / playlist advances.
+                            let mut yt_navigated_away = false;
+                            if current.source == VideoSource::YouTube {
+                                let expected_id = extract_youtube_video_id(&current.url);
+                                let page_id = telemetry
+                                    .page_url
+                                    .as_deref()
+                                    .and_then(extract_youtube_video_id);
+                                if expected_id.is_some() && page_id == expected_id {
+                                    expected_yt_video_seen = true;
+                                } else if expected_yt_video_seen
+                                    && !telemetry.is_ad
+                                    && expected_id.is_some()
+                                    && page_id.is_some()
+                                    && page_id != expected_id
+                                {
+                                    info!(
+                                        id = %current.id,
+                                        expected_video = ?expected_id,
+                                        actual_video = ?page_id,
+                                        "YouTube navigated away from queued video (autoplay-next?); advancing queue"
+                                    );
+                                    yt_navigated_away = true;
+                                }
+                            }
+
+                            // Auto-advance once the video finishes (ignoring YouTube ads & initial load grace)
+                            // or if YouTube already auto-advanced to a different video ID.
+                            let ended = (elapsed >= LOAD_GRACE_PERIOD
+                                && (telemetry.ended || telemetry.yt_ended)
+                                && !telemetry.is_ad)
+                                || yt_navigated_away;
+                            if ended {
+                                info!(
+                                    id = %current.id,
+                                    video_ended = telemetry.ended,
+                                    yt_ended = telemetry.yt_ended,
+                                    yt_navigated_away,
+                                    "Current video ended; advancing queue"
+                                );
                                 if let Some(next) = queue.take_next() {
-                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx, next).await;
+                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut expected_yt_video_seen, &mut jf_tracking, &jellyfin_event_tx, next).await;
                                 } else {
-                                    stop_playback(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx).await;
+                                    stop_playback(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut expected_yt_video_seen, &mut jf_tracking, &jellyfin_event_tx).await;
                                 }
                             }
 
@@ -1682,6 +1782,7 @@ pub fn spawn_controller(
                                     &mut status,
                                     &mut item_started_at,
                                     &mut fullscreen_achieved,
+                                    &mut expected_yt_video_seen,
                                 )
                                 .await;
                                 publish(&snapshot_tx, &status, &queue);
@@ -1708,6 +1809,7 @@ async fn try_adopt_on_connect(
     status: &mut PlaybackStatus,
     item_started_at: &mut Option<Instant>,
     fullscreen_achieved: &mut bool,
+    expected_yt_video_seen: &mut bool,
 ) {
     if !adopt_tab || *adoption_attempted || !browser.is_connected() || status.current.is_some() {
         return;
@@ -1735,6 +1837,7 @@ async fn try_adopt_on_connect(
                     };
                 }
             }
+            *expected_yt_video_seen = item.source == VideoSource::YouTube;
             status.current = Some(*item);
             *item_started_at = Some(Instant::now());
             // Do not unexpectedly force fullscreen on an already-open tab; user can toggle it manually.
@@ -1775,6 +1878,7 @@ async fn start_item(
     item_started_at: &mut Option<Instant>,
     fullscreen_achieved: &mut bool,
     fullscreen_attempts: &mut u32,
+    expected_yt_video_seen: &mut bool,
     jf_tracking: &mut Option<JellyfinTracking>,
     jellyfin_event_tx: &Option<mpsc::UnboundedSender<JellyfinPlaybackEvent>>,
     item: QueueItem,
@@ -1790,6 +1894,7 @@ async fn start_item(
     *item_started_at = None;
     *fullscreen_achieved = false;
     *fullscreen_attempts = 0;
+    *expected_yt_video_seen = false;
 
     match browser.open_item(&item).await {
         Ok(()) => {
@@ -1824,12 +1929,14 @@ async fn start_item(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stop_playback(
     browser: &mut BrowserController,
     status: &mut PlaybackStatus,
     item_started_at: &mut Option<Instant>,
     fullscreen_achieved: &mut bool,
     fullscreen_attempts: &mut u32,
+    expected_yt_video_seen: &mut bool,
     jf_tracking: &mut Option<JellyfinTracking>,
     jellyfin_event_tx: &Option<mpsc::UnboundedSender<JellyfinPlaybackEvent>>,
 ) {
@@ -1847,6 +1954,7 @@ async fn stop_playback(
     *item_started_at = None;
     *fullscreen_achieved = false;
     *fullscreen_attempts = 0;
+    *expected_yt_video_seen = false;
 }
 
 fn publish(tx: &watch::Sender<AppSnapshot>, status: &PlaybackStatus, queue: &QueueState) {
@@ -1950,6 +2058,41 @@ mod tests {
         assert!(telemetry.contains("getBoundingClientRect"));
         assert!(telemetry.contains("innerWidth"));
         assert!(telemetry.contains("innerHeight"));
+        assert!(telemetry.contains("ytp-autonav-toggle-button"));
+        assert!(telemetry.contains("getPlayerState"));
+        assert!(telemetry.contains("ended-mode"));
+        assert!(telemetry.contains("ytp-autonav-endscreen-countdown-overlay"));
+        assert!(telemetry.contains("window.location.href"));
+    }
+
+    #[test]
+    fn extracts_youtube_video_ids() {
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/watch?v=abc123&t=12s").as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/watch?v=abc123&list=PLxyz").as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://m.youtube.com/shorts/short99").as_deref(),
+            Some("short99")
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/live/live42").as_deref(),
+            Some("live42")
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://youtu.be/share7?t=5").as_deref(),
+            Some("share7")
+        );
+        assert_eq!(extract_youtube_video_id("https://www.youtube.com/"), None);
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/results?search_query=test"),
+            None
+        );
+        assert_eq!(extract_youtube_video_id("https://example.com/watch?v=abc123"), None);
     }
 
     #[test]
