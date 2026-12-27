@@ -674,23 +674,36 @@ impl BrowserController {
             "Navigating controlled browser tab"
         );
 
-        page.goto(&target_url)
-            .await
-            .with_context(|| format!("Failed to navigate to {target_url}"))?;
+        navigate_non_blocking(&page, &target_url).await?;
 
         if let Err(err) = page.bring_to_front().await {
             debug!(error = %err, "bring_to_front returned error after navigation");
         }
 
-        self.prepare_playback(&page, item.source).await?;
+        // For YouTube, avoid blocking the controller loop waiting for DOM teardown/load;
+        // the 1s poll loop triggers playback, autoplay suppression, and fullscreen once the
+        // target video ID is actually loaded.
+        if item.source != VideoSource::YouTube {
+            self.prepare_playback(&page, item.source).await?;
+        }
         Ok(())
     }
 
+    async fn kickoff_youtube_playback(&mut self) {
+        let Some(page) = self.page.clone() else {
+            return;
+        };
+        if let Err(err) = eval_with_gesture(&page, start_playback_script(VideoSource::YouTube)).await
+        {
+            debug!(error = %err, "YouTube playback kickoff script failed");
+        }
+    }
+
     async fn prepare_playback(&self, page: &Page, source: VideoSource) -> Result<()> {
-        let wait_timeout = match source {
+        let wait_timeout = Duration::from_secs(2).min(match source {
             VideoSource::YouTube => YOUTUBE_STARTUP_WAIT_TIMEOUT,
             _ => STARTUP_WAIT_TIMEOUT,
-        };
+        });
         let deadline = Instant::now() + wait_timeout;
         let selector = match source {
             VideoSource::DirectVideo | VideoSource::Jellyfin => "#player",
@@ -1023,11 +1036,34 @@ impl BrowserController {
         let Some(page) = self.page.clone() else {
             return Ok(());
         };
-        if let Err(err) = page.goto("about:blank").await {
-            warn!(error = %err, "Failed to navigate controlled tab to about:blank");
-            return Err(err.into());
+        if let Err(err) = navigate_non_blocking(&page, "about:blank").await {
+            warn!(error = format!("{err:#}"), "Failed to navigate controlled tab to about:blank");
+            return Err(err);
         }
         Ok(())
+    }
+}
+
+async fn navigate_non_blocking(page: &Page, target_url: &str) -> Result<()> {
+    let url_json = serde_json::to_string(target_url).context("Failed to encode target URL")?;
+    let js = format!("window.location.assign({url_json}); true");
+    if eval_with_gesture(page, &js).await.is_ok() {
+        return Ok(());
+    }
+
+    // Fallback for restricted pages like chrome://newtab where script navigation is blocked.
+    // chromiumoxide's page.goto() waits for Page.loadEventFired (up to 30s), which can stall on
+    // heavy SPAs like YouTube; cap the wait because Chrome has already received Page.navigate.
+    match tokio::time::timeout(Duration::from_secs(3), page.goto(target_url)).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => Err(err).with_context(|| format!("Failed to navigate to {target_url}")),
+        Err(_) => {
+            debug!(
+                target_url = %target_url,
+                "Navigation load wait exceeded 3s; continuing via polling"
+            );
+            Ok(())
+        }
     }
 }
 
@@ -1041,6 +1077,9 @@ async fn eval_with_gesture(page: &Page, expression: &str) -> Result<Option<serde
         .map_err(anyhow::Error::msg)?;
 
     let res = page.execute(params).await?;
+    if let Some(ex) = res.result.exception_details {
+        return Err(anyhow!("JS evaluation exception: {}", ex.text));
+    }
     Ok(res.result.result.value)
 }
 
@@ -1200,18 +1239,51 @@ fn telemetry_script(source: VideoSource) -> &'static str {
                 const player = document.querySelector('#movie_player');
                 const v = (player && player.querySelector('video')) || document.querySelector('video');
                 const isAd = Boolean(document.querySelector('#movie_player.ad-showing'));
-                const playerState = player && typeof player.getPlayerState === 'function' ? player.getPlayerState() : null;
+                let playerState = null;
+                try {
+                    if (player && typeof player.getPlayerState === 'function') {
+                        playerState = player.getPlayerState();
+                    }
+                } catch (_) {}
+                let playerApiFs = false;
+                try {
+                    if (player && typeof player.isFullscreen === 'function') {
+                        playerApiFs = Boolean(player.isFullscreen());
+                    }
+                } catch (_) {}
                 const countdown = document.querySelector('.ytp-autonav-endscreen-countdown-overlay');
                 const countdownVisible = Boolean(
                     countdown &&
                     countdown.offsetParent !== null &&
                     countdown.getBoundingClientRect().width > 0
                 );
+                const endscreen = document.querySelector('.html5-endscreen');
+                const endscreenStyle = endscreen ? window.getComputedStyle(endscreen) : null;
+                const endscreenRect = endscreen ? endscreen.getBoundingClientRect() : null;
+                const endscreenVisible = Boolean(
+                    endscreen &&
+                    endscreenStyle &&
+                    endscreenStyle.display !== 'none' &&
+                    endscreenStyle.visibility !== 'hidden' &&
+                    endscreenRect &&
+                    endscreenRect.width > 0 &&
+                    endscreenRect.height > 0 &&
+                    endscreen.querySelector('.ytp-videowall-still')
+                );
+                const nearEndPaused = Boolean(
+                    v &&
+                    v.paused &&
+                    Number.isFinite(v.duration) &&
+                    v.duration > 0 &&
+                    v.currentTime >= v.duration - 0.75
+                );
                 const ytEnded = Boolean(
                     (v && v.ended) ||
                     playerState === 0 ||
                     (player && player.classList.contains('ended-mode')) ||
-                    countdownVisible
+                    countdownVisible ||
+                    (v && v.paused && endscreenVisible) ||
+                    nearEndPaused
                 );
                 const winW = window.innerWidth;
                 const winH = window.innerHeight;
@@ -1220,7 +1292,7 @@ fn telemetry_script(source: VideoSource) -> &'static str {
                 const ytFsFlag = Boolean(player && (
                     player.classList.contains('ytp-fullscreen') ||
                     Boolean(document.querySelector('ytd-watch-flexy[fullscreen]')) ||
-                    (typeof player.isFullscreen === 'function' && Boolean(player.isFullscreen()))
+                    playerApiFs
                 ));
                 const playerFills = winW > 0 && winH > 0 && pr.width >= winW * 0.95 && pr.height >= winH * 0.95;
                 const videoFills = winW > 0 && winH > 0 && (vr.width >= winW * 0.90 || vr.height >= winH * 0.90);
@@ -1621,9 +1693,45 @@ pub fn spawn_controller(
 
                     match browser.poll_playback(current.source).await {
                         Ok(telemetry) => {
-                            let elapsed = item_started_at
-                                .map(|t| t.elapsed())
-                                .unwrap_or(Duration::ZERO);
+                            // Gate YouTube telemetry, fullscreen, and end detection on actually
+                            // reaching the requested video ID so a tearing-down previous page
+                            // can't overwrite state or false-trigger skipping the new video.
+                            let mut yt_navigated_away = false;
+                            if current.source == VideoSource::YouTube {
+                                let expected_id = extract_youtube_video_id(&current.url);
+                                let page_id = telemetry
+                                    .page_url
+                                    .as_deref()
+                                    .and_then(extract_youtube_video_id);
+                                if !expected_yt_video_seen && expected_id.is_some() {
+                                    if page_id == expected_id {
+                                        expected_yt_video_seen = true;
+                                        item_started_at = Some(Instant::now());
+                                        browser.kickoff_youtube_playback().await;
+                                    } else {
+                                        debug!(
+                                            id = %current.id,
+                                            expected_video = ?expected_id,
+                                            actual_video = ?page_id,
+                                            "Waiting for YouTube tab to finish navigating to queued video"
+                                        );
+                                        continue;
+                                    }
+                                } else if expected_yt_video_seen
+                                    && !telemetry.is_ad
+                                    && expected_id.is_some()
+                                    && page_id.is_some()
+                                    && page_id != expected_id
+                                {
+                                    info!(
+                                        id = %current.id,
+                                        expected_video = ?expected_id,
+                                        actual_video = ?page_id,
+                                        "YouTube navigated away from queued video (autoplay-next?); advancing queue"
+                                    );
+                                    yt_navigated_away = true;
+                                }
+                            }
 
                             status.current_time_secs = telemetry.current_time;
                             status.duration_secs = telemetry.duration;
@@ -1687,6 +1795,10 @@ pub fn spawn_controller(
                                 }
                             }
 
+                            let elapsed = item_started_at
+                                .map(|t| t.elapsed())
+                                .unwrap_or(Duration::ZERO);
+
                             // Retry fullscreen until the player confirms it entered fullscreen.
                             // Once achieved, stop auto-forcing so pressing Esc is respected.
                             if telemetry.is_fullscreen {
@@ -1705,32 +1817,6 @@ pub fn spawn_controller(
                                     Err(err) => {
                                         debug!(attempt = fullscreen_attempts, error = %err, "Fullscreen retry failed");
                                     }
-                                }
-                            }
-
-                            // Track YouTube video ID transitions to catch autoplay-next / playlist advances.
-                            let mut yt_navigated_away = false;
-                            if current.source == VideoSource::YouTube {
-                                let expected_id = extract_youtube_video_id(&current.url);
-                                let page_id = telemetry
-                                    .page_url
-                                    .as_deref()
-                                    .and_then(extract_youtube_video_id);
-                                if expected_id.is_some() && page_id == expected_id {
-                                    expected_yt_video_seen = true;
-                                } else if expected_yt_video_seen
-                                    && !telemetry.is_ad
-                                    && expected_id.is_some()
-                                    && page_id.is_some()
-                                    && page_id != expected_id
-                                {
-                                    info!(
-                                        id = %current.id,
-                                        expected_video = ?expected_id,
-                                        actual_video = ?page_id,
-                                        "YouTube navigated away from queued video (autoplay-next?); advancing queue"
-                                    );
-                                    yt_navigated_away = true;
                                 }
                             }
 
@@ -1922,6 +2008,7 @@ async fn start_item(
         }
         Err(err) => {
             warn!(id = %item.id, error = format!("{err:#}"), "Failed to start playback");
+            *item_started_at = Some(Instant::now());
             status.phase = PlaybackPhase::Error;
             status.error = Some(format!("{err:#}"));
             status.cdp_connected = browser.is_connected();
@@ -2062,6 +2149,9 @@ mod tests {
         assert!(telemetry.contains("getPlayerState"));
         assert!(telemetry.contains("ended-mode"));
         assert!(telemetry.contains("ytp-autonav-endscreen-countdown-overlay"));
+        assert!(telemetry.contains(".html5-endscreen"));
+        assert!(telemetry.contains(".ytp-videowall-still"));
+        assert!(!telemetry.contains(".ytp-ce-element"));
         assert!(telemetry.contains("window.location.href"));
     }
 
