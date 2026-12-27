@@ -8,6 +8,7 @@ use chromiumoxide::cdp::browser_protocol::input::{
     DispatchKeyEventParams, DispatchKeyEventType,
 };
 use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+use chromiumoxide::layout::Point;
 use chromiumoxide::{Browser, Page};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -23,8 +24,8 @@ use crate::queue::{
 use crate::source::VideoSource;
 
 const LOAD_GRACE_PERIOD: Duration = Duration::from_secs(3);
-const FULLSCREEN_RETRY_WINDOW: Duration = Duration::from_secs(5);
 const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
+const YOUTUBE_STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(300);
 const JELLYFIN_PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -296,7 +297,11 @@ impl BrowserController {
     }
 
     async fn prepare_playback(&self, page: &Page, source: VideoSource) -> Result<()> {
-        let deadline = Instant::now() + STARTUP_WAIT_TIMEOUT;
+        let wait_timeout = match source {
+            VideoSource::YouTube => YOUTUBE_STARTUP_WAIT_TIMEOUT,
+            _ => STARTUP_WAIT_TIMEOUT,
+        };
+        let deadline = Instant::now() + wait_timeout;
         let selector = match source {
             VideoSource::DirectVideo | VideoSource::Jellyfin => "#player",
             VideoSource::YouTube | VideoSource::Twitch => "video",
@@ -323,8 +328,7 @@ impl BrowserController {
             warn!(source = ?source, error = %err, "Initial playback script failed");
         }
 
-        if matches!(source, VideoSource::YouTube | VideoSource::Twitch) && !is_fullscreen(page).await
-        {
+        if source == VideoSource::Twitch && !is_fullscreen(page, source).await {
             if let Err(err) = dispatch_key_f(page).await {
                 debug!(source = ?source, error = %err, "Fallback 'f' key dispatch failed");
             }
@@ -431,28 +435,119 @@ impl BrowserController {
         Ok(())
     }
 
-    pub async fn request_fullscreen(&mut self, source: VideoSource, toggle: bool) -> Result<()> {
+    async fn trigger_youtube_fullscreen(&self, page: &Page, attempt: u32) -> Result<bool> {
+        let probe_js = r#"(() => {
+            const player = document.querySelector('#movie_player');
+            if (!player) return { state: 'not_ready' };
+            const isFs = Boolean(document.fullscreenElement) && (
+                player.classList.contains('ytp-fullscreen') ||
+                Boolean(document.querySelector('ytd-watch-flexy[fullscreen]')) ||
+                (typeof player.isFullscreen === 'function' && Boolean(player.isFullscreen()))
+            );
+            if (isFs) return { state: 'fullscreen' };
+            if (typeof player.getPlayerState !== 'function') return { state: 'not_ready' };
+            const v = player.querySelector('video');
+            if (!v || v.readyState < 1) return { state: 'not_ready' };
+            const fsBtn = player.querySelector('.ytp-fullscreen-button');
+            if (!fsBtn) return { state: 'not_ready' };
+            let rect = fsBtn.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return { state: 'not_ready' };
+            if (rect.bottom <= 0 || rect.top >= window.innerHeight || rect.right <= 0 || rect.left >= window.innerWidth) {
+                player.scrollIntoView({ block: 'center', behavior: 'instant' });
+                rect = fsBtn.getBoundingClientRect();
+            }
+            const inViewport = rect.width > 0 && rect.height > 0 &&
+                rect.bottom > 0 && rect.top < window.innerHeight &&
+                rect.right > 0 && rect.left < window.innerWidth;
+            return {
+                state: 'ready',
+                x: rect.left + rect.width / 2,
+                y: rect.top + rect.height / 2,
+                inViewport
+            };
+        })()"#;
+
+        let Some(val) = eval_with_gesture(page, probe_js).await? else {
+            return Ok(false);
+        };
+        let state = val.get("state").and_then(|v| v.as_str()).unwrap_or("not_ready");
+        if state == "fullscreen" {
+            return Ok(true);
+        }
+        if state != "ready" {
+            debug!(attempt, state, "YouTube player not ready for fullscreen yet");
+            return Ok(false);
+        }
+
+        let in_viewport = val
+            .get("inViewport")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let coords = match (
+            val.get("x").and_then(|v| v.as_f64()),
+            val.get("y").and_then(|v| v.as_f64()),
+        ) {
+            (Some(x), Some(y)) if x.is_finite() && y.is_finite() && in_viewport => Some((x, y)),
+            _ => None,
+        };
+
+        if attempt % 3 != 2 {
+            if let Some((x, y)) = coords {
+                debug!(attempt, x, y, "Clicking YouTube fullscreen button via CDP mouse input");
+                page.click(Point { x, y }).await?;
+            } else {
+                debug!(attempt, "Triggering YouTube fullscreen button via player JS");
+                eval_with_gesture(page, fullscreen_script(VideoSource::YouTube)).await?;
+            }
+        } else {
+            debug!(attempt, "Triggering YouTube fullscreen via player button/API JS fallback");
+            eval_with_gesture(page, fullscreen_script(VideoSource::YouTube)).await?;
+        }
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        Ok(is_fullscreen(page, VideoSource::YouTube).await)
+    }
+
+    pub async fn request_fullscreen(
+        &mut self,
+        source: VideoSource,
+        toggle: bool,
+        attempt: u32,
+    ) -> Result<bool> {
         let Some(page) = self.page.clone() else {
             return Err(anyhow!("No active controlled tab"));
         };
 
-        if toggle && is_fullscreen(&page).await {
-            let exit_js = "document.exitFullscreen && document.exitFullscreen().catch(() => {})";
+        if toggle && is_fullscreen(&page, source).await {
+            let exit_js = if source == VideoSource::YouTube {
+                r#"(() => {
+                    const fsBtn = document.querySelector('#movie_player .ytp-fullscreen-button');
+                    if (fsBtn) { fsBtn.click(); return true; }
+                    if (document.exitFullscreen) { document.exitFullscreen().catch(() => {}); return true; }
+                    return false;
+                })()"#
+            } else {
+                "document.exitFullscreen && document.exitFullscreen().catch(() => {})"
+            };
             eval_with_gesture(&page, exit_js).await?;
-            return Ok(());
+            return Ok(false);
+        }
+
+        if source == VideoSource::YouTube {
+            return self.trigger_youtube_fullscreen(&page, attempt).await;
         }
 
         let js = fullscreen_script(source);
         eval_with_gesture(&page, js).await?;
 
-        if matches!(source, VideoSource::YouTube | VideoSource::Twitch) {
+        if source == VideoSource::Twitch {
             tokio::time::sleep(Duration::from_millis(150)).await;
-            if !is_fullscreen(&page).await {
+            if !is_fullscreen(&page, source).await {
                 dispatch_key_f(&page).await?;
             }
         }
 
-        Ok(())
+        Ok(is_fullscreen(&page, source).await)
     }
 
     pub async fn stop(&mut self) -> Result<()> {
@@ -480,8 +575,22 @@ async fn eval_with_gesture(page: &Page, expression: &str) -> Result<Option<serde
     Ok(res.result.result.value)
 }
 
-async fn is_fullscreen(page: &Page) -> bool {
-    eval_with_gesture(page, "Boolean(document.fullscreenElement)")
+async fn is_fullscreen(page: &Page, source: VideoSource) -> bool {
+    let expr = match source {
+        VideoSource::YouTube => {
+            r#"(() => {
+                if (!document.fullscreenElement) return false;
+                const player = document.querySelector('#movie_player');
+                return Boolean(player && (
+                    player.classList.contains('ytp-fullscreen') ||
+                    Boolean(document.querySelector('ytd-watch-flexy[fullscreen]')) ||
+                    (typeof player.isFullscreen === 'function' && Boolean(player.isFullscreen()))
+                ));
+            })()"#
+        }
+        _ => "Boolean(document.fullscreenElement)",
+    };
+    eval_with_gesture(page, expr)
         .await
         .ok()
         .flatten()
@@ -518,19 +627,8 @@ fn start_playback_script(source: VideoSource) -> &'static str {
             r#"(() => {
                 const autonav = document.querySelector('.ytp-autonav-toggle-button[aria-checked="true"]');
                 if (autonav) autonav.click();
-                const v = document.querySelector('video');
+                const v = document.querySelector('#movie_player video') || document.querySelector('video');
                 if (v) { v.play().catch(() => {}); }
-                if (!document.fullscreenElement) {
-                    const fsBtn = document.querySelector('.ytp-fullscreen-button');
-                    if (fsBtn) {
-                        fsBtn.click();
-                    } else {
-                        const target = document.querySelector('#movie_player') || v;
-                        if (target && target.requestFullscreen) {
-                            target.requestFullscreen().catch(() => {});
-                        }
-                    }
-                }
                 return true;
             })()"#
         }
@@ -574,12 +672,18 @@ fn fullscreen_script(source: VideoSource) -> &'static str {
     match source {
         VideoSource::YouTube => {
             r#"(() => {
-                if (document.fullscreenElement) return true;
-                const fsBtn = document.querySelector('.ytp-fullscreen-button');
+                const player = document.querySelector('#movie_player');
+                if (!player) return false;
+                const isFs = Boolean(document.fullscreenElement) && (
+                    player.classList.contains('ytp-fullscreen') ||
+                    Boolean(document.querySelector('ytd-watch-flexy[fullscreen]')) ||
+                    (typeof player.isFullscreen === 'function' && Boolean(player.isFullscreen()))
+                );
+                if (isFs) return true;
+                const fsBtn = player.querySelector('.ytp-fullscreen-button');
                 if (fsBtn) { fsBtn.click(); return true; }
-                const target = document.querySelector('#movie_player') || document.querySelector('video');
-                if (target && target.requestFullscreen) {
-                    target.requestFullscreen().catch(() => {});
+                if (typeof player.toggleFullscreen === 'function') {
+                    player.toggleFullscreen();
                     return true;
                 }
                 return false;
@@ -616,8 +720,14 @@ fn telemetry_script(source: VideoSource) -> &'static str {
     match source {
         VideoSource::YouTube => {
             r#"(() => {
-                const v = document.querySelector('video');
+                const player = document.querySelector('#movie_player');
+                const v = (player && player.querySelector('video')) || document.querySelector('video');
                 const isAd = Boolean(document.querySelector('#movie_player.ad-showing'));
+                const isFullscreen = Boolean(document.fullscreenElement) && Boolean(player && (
+                    player.classList.contains('ytp-fullscreen') ||
+                    Boolean(document.querySelector('ytd-watch-flexy[fullscreen]')) ||
+                    (typeof player.isFullscreen === 'function' && Boolean(player.isFullscreen()))
+                ));
                 const rawTitle = document.title || '';
                 const title = rawTitle.endsWith(' - YouTube') ? rawTitle.slice(0, -10) : rawTitle;
                 return {
@@ -626,7 +736,7 @@ fn telemetry_script(source: VideoSource) -> &'static str {
                     ended: v ? v.ended : false,
                     currentTime: v && Number.isFinite(v.currentTime) ? v.currentTime : null,
                     duration: v && Number.isFinite(v.duration) ? v.duration : null,
-                    isFullscreen: Boolean(document.fullscreenElement),
+                    isFullscreen,
                     isAd,
                     volume: v && Number.isFinite(v.volume) ? v.volume : null,
                     muted: v ? Boolean(v.muted) : false,
@@ -797,6 +907,8 @@ pub fn spawn_controller(
             ..PlaybackStatus::default()
         };
         let mut item_started_at: Option<Instant> = None;
+        let mut fullscreen_achieved = false;
+        let mut fullscreen_attempts: u32 = 0;
         let mut jf_tracking: Option<JellyfinTracking> = None;
 
         // Initial connection attempt (non-fatal if browser isn't up yet).
@@ -828,7 +940,7 @@ pub fn spawn_controller(
                             let _ = reply.send(res);
                             if should_autostart {
                                 if let Some(next) = queue.take_next() {
-                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx, next).await;
+                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx, next).await;
                                 }
                             }
                             publish(&snapshot_tx, &status, &queue);
@@ -840,7 +952,7 @@ pub fn spawn_controller(
                             queue.push_back_items(items);
                             if should_autostart {
                                 if let Some(next) = queue.take_next() {
-                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx, next).await;
+                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx, next).await;
                                 }
                             }
                             publish(&snapshot_tx, &status, &queue);
@@ -852,7 +964,7 @@ pub fn spawn_controller(
                             queue.push_front_items(items);
                             if should_autostart {
                                 if let Some(next) = queue.take_next() {
-                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx, next).await;
+                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx, next).await;
                                 }
                             }
                             publish(&snapshot_tx, &status, &queue);
@@ -861,7 +973,7 @@ pub fn spawn_controller(
                             if !items.is_empty() {
                                 queue.push_front_items(items);
                                 if let Some(next) = queue.take_next() {
-                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx, next).await;
+                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx, next).await;
                                 }
                                 publish(&snapshot_tx, &status, &queue);
                             }
@@ -879,7 +991,7 @@ pub fn spawn_controller(
                         PlayerCommand::PlayNow { id, reply } => {
                             if let Some(item) = queue.take_by_id(id) {
                                 let _ = reply.send(true);
-                                start_item(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx, item).await;
+                                start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx, item).await;
                             } else {
                                 let _ = reply.send(false);
                             }
@@ -941,23 +1053,29 @@ pub fn spawn_controller(
                         }
                         PlayerCommand::Skip => {
                             if let Some(next) = queue.take_next() {
-                                start_item(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx, next).await;
+                                start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx, next).await;
                             } else {
-                                stop_playback(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx).await;
+                                stop_playback(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx).await;
                             }
                             publish(&snapshot_tx, &status, &queue);
                         }
                         PlayerCommand::ToggleFullscreen => {
                             if let Some(current) = status.current.clone() {
-                                if let Err(err) = browser.request_fullscreen(current.source, true).await {
-                                    warn!(error = %err, "Failed to toggle fullscreen");
-                                    status.error = Some(err.to_string());
+                                match browser.request_fullscreen(current.source, true, 0).await {
+                                    Ok(is_fs) => {
+                                        status.is_fullscreen = is_fs;
+                                        fullscreen_achieved = true;
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "Failed to toggle fullscreen");
+                                        status.error = Some(err.to_string());
+                                    }
                                 }
                             }
                             publish(&snapshot_tx, &status, &queue);
                         }
                         PlayerCommand::Stop => {
-                            stop_playback(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx).await;
+                            stop_playback(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx).await;
                             publish(&snapshot_tx, &status, &queue);
                         }
                         PlayerCommand::ClearQueue => {
@@ -1052,10 +1170,24 @@ pub fn spawn_controller(
                                 }
                             }
 
-                            // Retry fullscreen automatically only during the initial window.
-                            if elapsed < FULLSCREEN_RETRY_WINDOW && !telemetry.is_fullscreen {
-                                if let Err(err) = browser.request_fullscreen(current.source, false).await {
-                                    debug!(error = %err, "Fullscreen retry failed");
+                            // Retry fullscreen until the player confirms it entered fullscreen.
+                            // Once achieved, stop auto-forcing so pressing Esc is respected.
+                            if telemetry.is_fullscreen {
+                                fullscreen_achieved = true;
+                            } else if !fullscreen_achieved {
+                                fullscreen_attempts = fullscreen_attempts.saturating_add(1);
+                                match browser
+                                    .request_fullscreen(current.source, false, fullscreen_attempts)
+                                    .await
+                                {
+                                    Ok(true) => {
+                                        fullscreen_achieved = true;
+                                        status.is_fullscreen = true;
+                                    }
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        debug!(attempt = fullscreen_attempts, error = %err, "Fullscreen retry failed");
+                                    }
                                 }
                             }
 
@@ -1063,9 +1195,9 @@ pub fn spawn_controller(
                             if elapsed >= LOAD_GRACE_PERIOD && telemetry.ended && !telemetry.is_ad {
                                 info!(id = %current.id, "Current video ended; advancing queue");
                                 if let Some(next) = queue.take_next() {
-                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx, next).await;
+                                    start_item(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx, next).await;
                                 } else {
-                                    stop_playback(&mut browser, &mut status, &mut item_started_at, &mut jf_tracking, &jellyfin_event_tx).await;
+                                    stop_playback(&mut browser, &mut status, &mut item_started_at, &mut fullscreen_achieved, &mut fullscreen_attempts, &mut jf_tracking, &jellyfin_event_tx).await;
                                 }
                             }
 
@@ -1127,10 +1259,13 @@ fn emit_jf_stopped(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_item(
     browser: &mut BrowserController,
     status: &mut PlaybackStatus,
     item_started_at: &mut Option<Instant>,
+    fullscreen_achieved: &mut bool,
+    fullscreen_attempts: &mut u32,
     jf_tracking: &mut Option<JellyfinTracking>,
     jellyfin_event_tx: &Option<mpsc::UnboundedSender<JellyfinPlaybackEvent>>,
     item: QueueItem,
@@ -1143,11 +1278,14 @@ async fn start_item(
     status.duration_secs = None;
     status.is_fullscreen = false;
     status.error = None;
-    *item_started_at = Some(Instant::now());
+    *item_started_at = None;
+    *fullscreen_achieved = false;
+    *fullscreen_attempts = 0;
 
     match browser.open_item(&item).await {
         Ok(()) => {
             status.cdp_connected = browser.is_connected();
+            *item_started_at = Some(Instant::now());
             if let Some(meta) = &item.jellyfin {
                 let start_secs = ticks_to_secs(meta.start_position_ticks);
                 *jf_tracking = Some(JellyfinTracking {
@@ -1181,6 +1319,8 @@ async fn stop_playback(
     browser: &mut BrowserController,
     status: &mut PlaybackStatus,
     item_started_at: &mut Option<Instant>,
+    fullscreen_achieved: &mut bool,
+    fullscreen_attempts: &mut u32,
     jf_tracking: &mut Option<JellyfinTracking>,
     jellyfin_event_tx: &Option<mpsc::UnboundedSender<JellyfinPlaybackEvent>>,
 ) {
@@ -1196,6 +1336,8 @@ async fn stop_playback(
     status.is_fullscreen = false;
     status.error = None;
     *item_started_at = None;
+    *fullscreen_achieved = false;
+    *fullscreen_attempts = 0;
 }
 
 fn publish(tx: &watch::Sender<AppSnapshot>, status: &PlaybackStatus, queue: &QueueState) {
@@ -1281,5 +1423,20 @@ mod tests {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
+    }
+
+    #[test]
+    fn youtube_scripts_never_call_raw_request_fullscreen() {
+        let start = start_playback_script(VideoSource::YouTube);
+        assert!(!start.contains("requestFullscreen"));
+        assert!(!start.contains("ytp-fullscreen-button"));
+
+        let fs = fullscreen_script(VideoSource::YouTube);
+        assert!(!fs.contains("requestFullscreen"));
+        assert!(fs.contains(".ytp-fullscreen-button"));
+
+        let telemetry = telemetry_script(VideoSource::YouTube);
+        assert!(telemetry.contains("ytp-fullscreen"));
+        assert!(telemetry.contains("ytd-watch-flexy[fullscreen]"));
     }
 }
