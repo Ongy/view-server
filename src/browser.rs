@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use chromiumoxide::cdp::browser_protocol::input::{
@@ -16,12 +16,213 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use url::{form_urlencoded, Url};
+use uuid::Uuid;
 
 use crate::queue::{
     AppSnapshot, JellyfinPlaybackEvent, PlaybackPhase, PlaybackStatus, PlayerCommand, QueueItem,
     QueueState,
 };
-use crate::source::VideoSource;
+use crate::source::{classify_url, VideoSource};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdoptedTab {
+    Playing(Box<QueueItem>),
+    BlankTab,
+}
+
+const TWITCH_RESERVED_PATHS: &[&str] = &[
+    "directory",
+    "downloads",
+    "jobs",
+    "p",
+    "products",
+    "search",
+    "settings",
+    "subscriptions",
+    "inventory",
+    "wallet",
+    "drops",
+    "turbo",
+    "login",
+    "signup",
+    "videos",
+];
+
+const DIRECT_VIDEO_EXTENSIONS: &[&str] = &[".mp4", ".webm", ".mkv", ".ogg", ".ogv", ".mov", ".m4v"];
+
+fn non_empty_trimmed(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn is_host_or_subdomain(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+fn hosts_match_local(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || (is_loopback_host(a) && is_loopback_host(b))
+}
+
+fn classify_adoptable_target(
+    raw_url: &str,
+    tab_title: &str,
+    local_player_base_url: &str,
+) -> Option<(u8, AdoptedTab)> {
+    let trimmed = raw_url.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Some((20, AdoptedTab::BlankTab));
+    }
+    if trimmed.eq_ignore_ascii_case("chrome://newtab")
+        || trimmed.eq_ignore_ascii_case("chrome://newtab/")
+    {
+        return Some((10, AdoptedTab::BlankTab));
+    }
+
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+
+    // Priority 100: local self-hosted /player tab with a valid `src` query param.
+    if let Ok(local_base) = Url::parse(local_player_base_url.trim_end_matches('/')) {
+        if let (Some(h), Some(lh)) = (parsed.host_str(), local_base.host_str()) {
+            let same_port = parsed.port_or_known_default() == local_base.port_or_known_default();
+            let expected_path = format!("{}/player", local_base.path().trim_end_matches('/'));
+            if parsed.scheme() == local_base.scheme()
+                && same_port
+                && hosts_match_local(h, lh)
+                && parsed.path() == expected_path
+            {
+                let mut src_param = None;
+                let mut title_param = None;
+                for (k, v) in parsed.query_pairs() {
+                    if k == "src" {
+                        src_param = Some(v.into_owned());
+                    } else if k == "title" {
+                        title_param = non_empty_trimmed(&v);
+                    }
+                }
+                let src_raw = src_param?;
+                let (valid_src, _) = classify_url(&src_raw).ok()?;
+                let fallback_title = non_empty_trimmed(tab_title)
+                    .filter(|t| t != "Direct Video Player");
+                return Some((
+                    100,
+                    AdoptedTab::Playing(Box::new(QueueItem {
+                        id: Uuid::new_v4(),
+                        url: valid_src,
+                        title: title_param.or(fallback_title),
+                        source: VideoSource::DirectVideo,
+                        added_at_epoch_ms: current_epoch_ms(),
+                        jellyfin: None,
+                    })),
+                ));
+            }
+        }
+    }
+
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|it| it.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+
+    // Priority 90: playable YouTube watch/shorts/live/youtu.be tab.
+    let is_yt_playable = if host == "youtu.be" {
+        !segments.is_empty()
+    } else if is_host_or_subdomain(&host, "youtube.com") {
+        match parsed.path() {
+            "/watch" => parsed
+                .query_pairs()
+                .any(|(k, v)| k == "v" && !v.trim().is_empty()),
+            _ => {
+                segments.len() >= 2
+                    && matches!(segments[0], "shorts" | "live")
+                    && !segments[1].is_empty()
+            }
+        }
+    } else {
+        false
+    };
+    if is_yt_playable {
+        let cleaned = tab_title
+            .trim()
+            .strip_suffix(" - YouTube")
+            .unwrap_or(tab_title.trim());
+        return Some((
+            90,
+            AdoptedTab::Playing(Box::new(QueueItem {
+                id: Uuid::new_v4(),
+                url: trimmed.to_string(),
+                title: non_empty_trimmed(cleaned),
+                source: VideoSource::YouTube,
+                added_at_epoch_ms: current_epoch_ms(),
+                jellyfin: None,
+            })),
+        ));
+    }
+
+    // Priority 80: playable Twitch clip, VOD, or channel tab.
+    let is_twitch_playable = if host == "clips.twitch.tv" {
+        !segments.is_empty()
+    } else if is_host_or_subdomain(&host, "twitch.tv") {
+        (segments.len() >= 2 && segments[0].eq_ignore_ascii_case("videos"))
+            || (segments.len() >= 3 && segments[1].eq_ignore_ascii_case("clip"))
+            || (segments.len() == 1
+                && !TWITCH_RESERVED_PATHS.contains(&segments[0].to_ascii_lowercase().as_str()))
+    } else {
+        false
+    };
+    if is_twitch_playable {
+        let cleaned = tab_title
+            .trim()
+            .strip_suffix(" - Twitch")
+            .unwrap_or(tab_title.trim());
+        return Some((
+            80,
+            AdoptedTab::Playing(Box::new(QueueItem {
+                id: Uuid::new_v4(),
+                url: trimmed.to_string(),
+                title: non_empty_trimmed(cleaned),
+                source: VideoSource::Twitch,
+                added_at_epoch_ms: current_epoch_ms(),
+                jellyfin: None,
+            })),
+        ));
+    }
+
+    // Priority 70: direct video file URL.
+    let path_lower = parsed.path().to_ascii_lowercase();
+    if DIRECT_VIDEO_EXTENSIONS
+        .iter()
+        .any(|ext| path_lower.ends_with(ext))
+    {
+        return Some((
+            70,
+            AdoptedTab::Playing(Box::new(QueueItem {
+                id: Uuid::new_v4(),
+                url: trimmed.to_string(),
+                title: non_empty_trimmed(tab_title),
+                source: VideoSource::DirectVideo,
+                added_at_epoch_ms: current_epoch_ms(),
+                jellyfin: None,
+            })),
+        ));
+    }
+
+    None
+}
 
 const LOAD_GRACE_PERIOD: Duration = Duration::from_secs(3);
 const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
@@ -258,6 +459,136 @@ impl BrowserController {
         }
         self.page = Some(page.clone());
         Ok(page)
+    }
+
+    pub async fn adopt_existing_tab(&mut self) -> Result<Option<AdoptedTab>> {
+        if self.page.is_some() {
+            return Ok(None);
+        }
+        let Some(browser) = self.browser.as_mut() else {
+            return Ok(None);
+        };
+
+        let targets = browser
+            .fetch_targets()
+            .await
+            .context("Failed to fetch existing Chrome targets for tab adoption")?;
+
+        let mut candidates: Vec<(u8, String, String, chromiumoxide::cdp::browser_protocol::target::TargetId, AdoptedTab)> = targets
+            .into_iter()
+            .filter(|t| t.r#type == "page")
+            .filter_map(|t| {
+                let (prio, adopted) =
+                    classify_adoptable_target(&t.url, &t.title, &self.local_player_base_url)?;
+                Some((prio, t.url, t.title, t.target_id, adopted))
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            debug!("No suitable existing browser tab found to adopt");
+            return Ok(None);
+        }
+
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+        // chromiumoxide attaches fetched targets asynchronously, so retry briefly.
+        let mut attached_playing: Vec<(u8, String, Page, Box<QueueItem>)> = Vec::new();
+        let mut attached_blank: Option<(u8, String, Page)> = None;
+
+        for (prio, url, _title, target_id, adopted) in candidates {
+            let mut page_opt = None;
+            for _ in 0..15 {
+                if let Ok(p) = browser.get_page(target_id.clone()).await {
+                    page_opt = Some(p);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let Some(page) = page_opt else {
+                debug!(url = %url, "Timed out attaching to existing target");
+                continue;
+            };
+
+            match adopted {
+                AdoptedTab::Playing(item) => {
+                    attached_playing.push((prio, url, page, item));
+                }
+                AdoptedTab::BlankTab => {
+                    if attached_blank.is_none() {
+                        attached_blank = Some((prio, url, page));
+                    }
+                }
+            }
+        }
+
+        if !attached_playing.is_empty() {
+            struct BestCandidate {
+                score: (bool, bool, bool, u8),
+                url: String,
+                page: Page,
+                item: Box<QueueItem>,
+            }
+            let mut best: Option<BestCandidate> = None;
+            for (prio, url, page, item) in attached_playing {
+                let score = if attached_playing_needs_probe(&page).await {
+                    let probe = eval_with_gesture(
+                        &page,
+                        r#"(() => {
+                            const v = document.querySelector('video');
+                            return {
+                                visible: document.visibilityState === 'visible',
+                                playing: Boolean(v && !v.paused && !v.ended),
+                                fullscreen: Boolean(document.fullscreenElement)
+                            };
+                        })()"#,
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                    let visible = probe
+                        .as_ref()
+                        .and_then(|v| v.get("visible"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let playing = probe
+                        .as_ref()
+                        .and_then(|v| v.get("playing"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let fullscreen = probe
+                        .as_ref()
+                        .and_then(|v| v.get("fullscreen"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    (fullscreen, playing, visible, prio)
+                } else {
+                    (false, false, false, prio)
+                };
+
+                if best.as_ref().is_none_or(|b| score > b.score) {
+                    best = Some(BestCandidate {
+                        score,
+                        url,
+                        page,
+                        item,
+                    });
+                }
+            }
+
+            if let Some(chosen) = best {
+                info!(url = %chosen.url, source = ?chosen.item.source, title = ?chosen.item.title, "Adopted existing playing browser tab");
+                self.page = Some(chosen.page);
+                return Ok(Some(AdoptedTab::Playing(chosen.item)));
+            }
+        }
+
+        if let Some((_prio, url, page)) = attached_blank {
+            info!(url = %url, "Adopted existing blank browser tab");
+            self.page = Some(page);
+            return Ok(Some(AdoptedTab::BlankTab));
+        }
+
+        Ok(None)
     }
 
     fn player_url_for(&self, item: &QueueItem) -> String {
@@ -997,10 +1328,16 @@ fn resolve_ws_from_active_port(
     Ok(None)
 }
 
+async fn attached_playing_needs_probe(page: &Page) -> bool {
+    page.url().await.is_ok()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_controller(
     cdp_url: String,
     devtools_active_port: Option<PathBuf>,
     local_player_base_url: String,
+    adopt_tab: bool,
     jellyfin_enabled: bool,
     jellyfin_event_tx: Option<mpsc::UnboundedSender<JellyfinPlaybackEvent>>,
     mut cmd_rx: mpsc::Receiver<PlayerCommand>,
@@ -1016,6 +1353,7 @@ pub fn spawn_controller(
         let mut item_started_at: Option<Instant> = None;
         let mut fullscreen_achieved = false;
         let mut fullscreen_attempts: u32 = 0;
+        let mut adoption_attempted = false;
         let mut jf_tracking: Option<JellyfinTracking> = None;
 
         // Initial connection attempt (non-fatal if browser isn't up yet).
@@ -1023,6 +1361,15 @@ pub fn spawn_controller(
             warn!(error = format!("{err:#}"), "Initial CDP connection failed; will retry in background");
         }
         status.cdp_connected = browser.is_connected();
+        try_adopt_on_connect(
+            adopt_tab,
+            &mut adoption_attempted,
+            &mut browser,
+            &mut status,
+            &mut item_started_at,
+            &mut fullscreen_achieved,
+        )
+        .await;
         publish(&snapshot_tx, &status, &queue);
 
         let mut poll_tick = tokio::time::interval(Duration::from_secs(1));
@@ -1328,6 +1675,15 @@ pub fn spawn_controller(
                                 if status.error.as_deref().is_some_and(|e| e.contains("CDP")) {
                                     status.error = None;
                                 }
+                                try_adopt_on_connect(
+                                    adopt_tab,
+                                    &mut adoption_attempted,
+                                    &mut browser,
+                                    &mut status,
+                                    &mut item_started_at,
+                                    &mut fullscreen_achieved,
+                                )
+                                .await;
                                 publish(&snapshot_tx, &status, &queue);
                             }
                             Err(err) => {
@@ -1343,6 +1699,52 @@ pub fn spawn_controller(
             }
         }
     })
+}
+
+async fn try_adopt_on_connect(
+    adopt_tab: bool,
+    adoption_attempted: &mut bool,
+    browser: &mut BrowserController,
+    status: &mut PlaybackStatus,
+    item_started_at: &mut Option<Instant>,
+    fullscreen_achieved: &mut bool,
+) {
+    if !adopt_tab || *adoption_attempted || !browser.is_connected() || status.current.is_some() {
+        return;
+    }
+    *adoption_attempted = true;
+
+    match browser.adopt_existing_tab().await {
+        Ok(Some(AdoptedTab::Playing(mut item))) => {
+            if let Ok(telemetry) = browser.poll_playback(item.source).await {
+                status.current_time_secs = telemetry.current_time;
+                status.duration_secs = telemetry.duration;
+                status.is_fullscreen = telemetry.is_fullscreen;
+                if item.title.is_none() {
+                    if let Some(ref t) = telemetry.title {
+                        if let Some(cleaned) = non_empty_trimmed(t) {
+                            item.title = Some(cleaned);
+                        }
+                    }
+                }
+                if telemetry.has_video {
+                    status.phase = if telemetry.paused {
+                        PlaybackPhase::Paused
+                    } else {
+                        PlaybackPhase::Playing
+                    };
+                }
+            }
+            status.current = Some(*item);
+            *item_started_at = Some(Instant::now());
+            // Do not unexpectedly force fullscreen on an already-open tab; user can toggle it manually.
+            *fullscreen_achieved = true;
+        }
+        Ok(Some(AdoptedTab::BlankTab)) | Ok(None) => {}
+        Err(err) => {
+            warn!(error = format!("{err:#}"), "Failed to adopt existing browser tab");
+        }
+    }
 }
 
 fn emit_jf_stopped(
@@ -1548,5 +1950,84 @@ mod tests {
         assert!(telemetry.contains("getBoundingClientRect"));
         assert!(telemetry.contains("innerWidth"));
         assert!(telemetry.contains("innerHeight"));
+    }
+
+    #[test]
+    fn classifies_adoptable_targets() {
+        let base = "http://127.0.0.1:3000";
+
+        // Local /player tab adopted, queue UI rejected
+        let (prio, adopted) = classify_adoptable_target(
+            "http://127.0.0.1:3000/player?src=https%3A%2F%2Fexample.com%2Fv.mp4&title=Demo",
+            "Direct Video Player",
+            base,
+        )
+        .unwrap();
+        assert_eq!(prio, 100);
+        match adopted {
+            AdoptedTab::Playing(item) => {
+                assert_eq!(item.url, "https://example.com/v.mp4");
+                assert_eq!(item.title.as_deref(), Some("Demo"));
+                assert_eq!(item.source, VideoSource::DirectVideo);
+            }
+            other => panic!("expected Playing, got {other:?}"),
+        }
+        assert!(classify_adoptable_target("http://127.0.0.1:3000/", "view-server", base).is_none());
+
+        // YouTube playable vs non-playable
+        let (prio, yt) = classify_adoptable_target(
+            "https://www.youtube.com/watch?v=abc123",
+            "Cool Video - YouTube",
+            base,
+        )
+        .unwrap();
+        assert_eq!(prio, 90);
+        match yt {
+            AdoptedTab::Playing(item) => {
+                assert_eq!(item.source, VideoSource::YouTube);
+                assert_eq!(item.title.as_deref(), Some("Cool Video"));
+            }
+            other => panic!("expected Playing, got {other:?}"),
+        }
+        assert!(classify_adoptable_target("https://www.youtube.com/shorts/xyz", "Short", base).is_some());
+        assert!(classify_adoptable_target("https://www.youtube.com/live/xyz", "Live", base).is_some());
+        assert!(classify_adoptable_target("https://youtu.be/xyz", "Share", base).is_some());
+        assert!(classify_adoptable_target("https://www.youtube.com/", "YouTube", base).is_none());
+        assert!(classify_adoptable_target("https://www.youtube.com/results?search_query=rust", "Search", base).is_none());
+
+        // Twitch playable vs non-playable
+        let (prio, tw) = classify_adoptable_target(
+            "https://www.twitch.tv/somechannel",
+            "SomeChannel - Twitch",
+            base,
+        )
+        .unwrap();
+        assert_eq!(prio, 80);
+        match tw {
+            AdoptedTab::Playing(item) => {
+                assert_eq!(item.source, VideoSource::Twitch);
+                assert_eq!(item.title.as_deref(), Some("SomeChannel"));
+            }
+            other => panic!("expected Playing, got {other:?}"),
+        }
+        assert!(classify_adoptable_target("https://www.twitch.tv/videos/12345", "VOD", base).is_some());
+        assert!(classify_adoptable_target("https://clips.twitch.tv/ClipSlug", "Clip", base).is_some());
+        assert!(classify_adoptable_target("https://www.twitch.tv/somechannel/clip/ClipSlug", "Clip", base).is_some());
+        assert!(classify_adoptable_target("https://www.twitch.tv/", "Twitch", base).is_none());
+        assert!(classify_adoptable_target("https://www.twitch.tv/directory", "Browse", base).is_none());
+        assert!(classify_adoptable_target("https://www.twitch.tv/settings", "Settings", base).is_none());
+
+        // Direct video URL vs unrelated web page
+        let (prio, dv) = classify_adoptable_target("https://cdn.example.com/movie.MP4", "Movie", base).unwrap();
+        assert_eq!(prio, 70);
+        assert!(matches!(dv, AdoptedTab::Playing(_)));
+        assert!(classify_adoptable_target("https://cdn.example.com/clip.webm", "Clip", base).is_some());
+        assert!(classify_adoptable_target("https://example.com/article", "Article", base).is_none());
+
+        // Blank tabs vs internal Chrome pages
+        assert_eq!(classify_adoptable_target("about:blank", "", base), Some((20, AdoptedTab::BlankTab)));
+        assert_eq!(classify_adoptable_target("chrome://newtab/", "New Tab", base), Some((10, AdoptedTab::BlankTab)));
+        assert!(classify_adoptable_target("chrome://settings", "Settings", base).is_none());
+        assert!(classify_adoptable_target("devtools://devtools/bundled/inspector.html", "DevTools", base).is_none());
     }
 }

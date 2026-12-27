@@ -41,6 +41,10 @@ struct Args {
     #[arg(long, env = "PLAYER_BASE_URL")]
     player_base_url: Option<String>,
 
+    /// Disable adopting a suitable already-open browser tab on startup.
+    #[arg(long, env = "NO_ADOPT_TAB", default_value_t = false)]
+    no_adopt_tab: bool,
+
     /// Jellyfin server base URL (e.g. http://192.168.1.10:8096). Enables acting as a Jellyfin remote control target.
     #[arg(long, env = "JELLYFIN_URL")]
     jellyfin_url: Option<String>,
@@ -129,6 +133,7 @@ async fn main() -> anyhow::Result<()> {
         args.cdp_url.clone(),
         args.devtools_active_port.clone(),
         player_base_url.clone(),
+        !args.no_adopt_tab,
         jellyfin_config.is_some(),
         jellyfin_event_tx,
         cmd_rx,

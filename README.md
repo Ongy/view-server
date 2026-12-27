@@ -59,6 +59,9 @@ Environment variables are also supported:
 - `CDP_URL` (default `http://127.0.0.1:9222`)
 - `DEVTOOLS_ACTIVE_PORT` (optional explicit path to `DevToolsActivePort`)
 - `PLAYER_BASE_URL` (default `http://127.0.0.1:<bind_port>`)
+- `NO_ADOPT_TAB` (set `true`/`1` or pass `--no-adopt-tab` to disable adopting an already-open tab on startup)
+
+On startup (or first reconnect while idle), `view-server` automatically adopts a suitable already-open tab if found — preferring local `/player` tabs, playable YouTube/Twitch/direct-video tabs, or blank tabs (`about:blank` / `chrome://newtab`) — while ignoring unrelated browsing tabs and the queue UI itself. It does not force fullscreen on adopted playing tabs, so you can toggle it manually from the UI.
 
 Then open `http://localhost:3000` (or `http://<server-ip>:3000` from another device on your LAN).
 
