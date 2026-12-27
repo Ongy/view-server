@@ -29,6 +29,32 @@ const YOUTUBE_STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(300);
 const JELLYFIN_PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 
+const YT_IS_FULLSCREEN_JS: &str = r#"(() => {
+    if (!document.fullscreenElement) return false;
+    const player = document.querySelector('#movie_player');
+    if (!player) return false;
+    const v = player.querySelector('video');
+    if (!v) return false;
+    const winW = window.innerWidth;
+    const winH = window.innerHeight;
+    if (winW <= 0 || winH <= 0) return false;
+    const pr = player.getBoundingClientRect();
+    const vr = v.getBoundingClientRect();
+    const ytFsFlag = player.classList.contains('ytp-fullscreen') ||
+        Boolean(document.querySelector('ytd-watch-flexy[fullscreen]')) ||
+        (typeof player.isFullscreen === 'function' && Boolean(player.isFullscreen()));
+    const playerFills = pr.width >= winW * 0.95 && pr.height >= winH * 0.95;
+    const videoFills = vr.width >= winW * 0.90 || vr.height >= winH * 0.90;
+    return Boolean(ytFsFlag && playerFills && videoFills);
+})()"#;
+
+const YT_RESIZE_JS: &str = r#"(() => {
+    window.dispatchEvent(new Event('resize'));
+    const p = document.querySelector('#movie_player');
+    if (p && typeof p.setSize === 'function') p.setSize();
+    return true;
+})()"#;
+
 fn secs_to_ticks(secs: f64) -> i64 {
     if !secs.is_finite() || secs <= 0.0 {
         return 0;
@@ -438,20 +464,48 @@ impl BrowserController {
     async fn trigger_youtube_fullscreen(&self, page: &Page, attempt: u32) -> Result<bool> {
         let probe_js = r#"(() => {
             const player = document.querySelector('#movie_player');
-            if (!player) return { state: 'not_ready' };
-            const isFs = Boolean(document.fullscreenElement) && (
-                player.classList.contains('ytp-fullscreen') ||
-                Boolean(document.querySelector('ytd-watch-flexy[fullscreen]')) ||
-                (typeof player.isFullscreen === 'function' && Boolean(player.isFullscreen()))
-            );
-            if (isFs) return { state: 'fullscreen' };
-            if (typeof player.getPlayerState !== 'function') return { state: 'not_ready' };
+            if (!player) return { state: 'not_ready', reason: 'no_player' };
             const v = player.querySelector('video');
-            if (!v || v.readyState < 1) return { state: 'not_ready' };
+            const winW = window.innerWidth;
+            const winH = window.innerHeight;
+            const pr = player.getBoundingClientRect();
+            const vr = v ? v.getBoundingClientRect() : { width: 0, height: 0 };
+            const ytFsFlag = player.classList.contains('ytp-fullscreen') ||
+                Boolean(document.querySelector('ytd-watch-flexy[fullscreen]')) ||
+                (typeof player.isFullscreen === 'function' && Boolean(player.isFullscreen()));
+            const playerFills = winW > 0 && winH > 0 && pr.width >= winW * 0.95 && pr.height >= winH * 0.95;
+            const videoFills = winW > 0 && winH > 0 && (vr.width >= winW * 0.90 || vr.height >= winH * 0.90);
+            const hasDocFs = Boolean(document.fullscreenElement);
+
+            if (hasDocFs && ytFsFlag && playerFills && videoFills) {
+                return { state: 'fullscreen' };
+            }
+
+            if (hasDocFs) {
+                return {
+                    state: 'partial_fullscreen',
+                    winW,
+                    winH,
+                    playerW: Math.round(pr.width),
+                    playerH: Math.round(pr.height),
+                    videoW: Math.round(vr.width),
+                    videoH: Math.round(vr.height),
+                    ytFsFlag,
+                    playerFills,
+                    videoFills,
+                    fsTag: document.fullscreenElement ? document.fullscreenElement.tagName : null
+                };
+            }
+
+            if (document.readyState !== 'complete') return { state: 'not_ready', reason: 'doc_loading' };
+            if (typeof player.getPlayerState !== 'function') return { state: 'not_ready', reason: 'no_player_api' };
+            if (!v || v.readyState < 2 || v.videoWidth <= 0 || v.videoHeight <= 0 || vr.width <= 0 || vr.height <= 0) {
+                return { state: 'not_ready', reason: 'video_not_sized' };
+            }
             const fsBtn = player.querySelector('.ytp-fullscreen-button');
-            if (!fsBtn) return { state: 'not_ready' };
+            if (!fsBtn) return { state: 'not_ready', reason: 'no_fs_button' };
             let rect = fsBtn.getBoundingClientRect();
-            if (rect.width <= 0 || rect.height <= 0) return { state: 'not_ready' };
+            if (rect.width <= 0 || rect.height <= 0) return { state: 'not_ready', reason: 'fs_button_hidden' };
             if (rect.bottom <= 0 || rect.top >= window.innerHeight || rect.right <= 0 || rect.left >= window.innerWidth) {
                 player.scrollIntoView({ block: 'center', behavior: 'instant' });
                 rect = fsBtn.getBoundingClientRect();
@@ -474,8 +528,49 @@ impl BrowserController {
         if state == "fullscreen" {
             return Ok(true);
         }
+        if state == "partial_fullscreen" {
+            let yt_fs_flag = val.get("ytFsFlag").and_then(|v| v.as_bool()).unwrap_or(false);
+            let player_fills = val.get("playerFills").and_then(|v| v.as_bool()).unwrap_or(false);
+            let video_fills = val.get("videoFills").and_then(|v| v.as_bool()).unwrap_or(false);
+            info!(
+                attempt,
+                win_w = val.get("winW").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                win_h = val.get("winH").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                player_w = val.get("playerW").and_then(|v| v.as_i64()).unwrap_or(0),
+                player_h = val.get("playerH").and_then(|v| v.as_i64()).unwrap_or(0),
+                video_w = val.get("videoW").and_then(|v| v.as_i64()).unwrap_or(0),
+                video_h = val.get("videoH").and_then(|v| v.as_i64()).unwrap_or(0),
+                yt_fs_flag,
+                player_fills,
+                video_fills,
+                fs_tag = val.get("fsTag").and_then(|v| v.as_str()).unwrap_or("none"),
+                "Detected partial YouTube fullscreen; recovering"
+            );
+
+            if yt_fs_flag && player_fills && !video_fills && attempt % 2 == 1 {
+                debug!(attempt, "Dispatching resize/setSize to fix partial YouTube video size");
+                eval_with_gesture(page, YT_RESIZE_JS).await?;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if is_fullscreen(page, VideoSource::YouTube).await {
+                    return Ok(true);
+                }
+            }
+
+            info!(attempt, "Exiting partial fullscreen so next tick can re-enter cleanly");
+            eval_with_gesture(
+                page,
+                "document.exitFullscreen && document.exitFullscreen().catch(() => {})",
+            )
+            .await?;
+            return Ok(false);
+        }
         if state != "ready" {
-            debug!(attempt, state, "YouTube player not ready for fullscreen yet");
+            debug!(
+                attempt,
+                state,
+                reason = val.get("reason").and_then(|v| v.as_str()).unwrap_or("unknown"),
+                "YouTube player not ready for fullscreen yet"
+            );
             return Ok(false);
         }
 
@@ -504,7 +599,17 @@ impl BrowserController {
             eval_with_gesture(page, fullscreen_script(VideoSource::YouTube)).await?;
         }
 
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if eval_with_gesture(page, "Boolean(document.fullscreenElement)")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            let _ = eval_with_gesture(page, YT_RESIZE_JS).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
         Ok(is_fullscreen(page, VideoSource::YouTube).await)
     }
 
@@ -577,17 +682,7 @@ async fn eval_with_gesture(page: &Page, expression: &str) -> Result<Option<serde
 
 async fn is_fullscreen(page: &Page, source: VideoSource) -> bool {
     let expr = match source {
-        VideoSource::YouTube => {
-            r#"(() => {
-                if (!document.fullscreenElement) return false;
-                const player = document.querySelector('#movie_player');
-                return Boolean(player && (
-                    player.classList.contains('ytp-fullscreen') ||
-                    Boolean(document.querySelector('ytd-watch-flexy[fullscreen]')) ||
-                    (typeof player.isFullscreen === 'function' && Boolean(player.isFullscreen()))
-                ));
-            })()"#
-        }
+        VideoSource::YouTube => YT_IS_FULLSCREEN_JS,
         _ => "Boolean(document.fullscreenElement)",
     };
     eval_with_gesture(page, expr)
@@ -674,12 +769,17 @@ fn fullscreen_script(source: VideoSource) -> &'static str {
             r#"(() => {
                 const player = document.querySelector('#movie_player');
                 if (!player) return false;
-                const isFs = Boolean(document.fullscreenElement) && (
-                    player.classList.contains('ytp-fullscreen') ||
+                const v = player.querySelector('video');
+                const winW = window.innerWidth;
+                const winH = window.innerHeight;
+                const pr = player.getBoundingClientRect();
+                const vr = v ? v.getBoundingClientRect() : { width: 0, height: 0 };
+                const ytFsFlag = player.classList.contains('ytp-fullscreen') ||
                     Boolean(document.querySelector('ytd-watch-flexy[fullscreen]')) ||
-                    (typeof player.isFullscreen === 'function' && Boolean(player.isFullscreen()))
-                );
-                if (isFs) return true;
+                    (typeof player.isFullscreen === 'function' && Boolean(player.isFullscreen()));
+                const playerFills = winW > 0 && winH > 0 && pr.width >= winW * 0.95 && pr.height >= winH * 0.95;
+                const videoFills = winW > 0 && winH > 0 && (vr.width >= winW * 0.90 || vr.height >= winH * 0.90);
+                if (document.fullscreenElement && ytFsFlag && playerFills && videoFills) return true;
                 const fsBtn = player.querySelector('.ytp-fullscreen-button');
                 if (fsBtn) { fsBtn.click(); return true; }
                 if (typeof player.toggleFullscreen === 'function') {
@@ -723,11 +823,18 @@ fn telemetry_script(source: VideoSource) -> &'static str {
                 const player = document.querySelector('#movie_player');
                 const v = (player && player.querySelector('video')) || document.querySelector('video');
                 const isAd = Boolean(document.querySelector('#movie_player.ad-showing'));
-                const isFullscreen = Boolean(document.fullscreenElement) && Boolean(player && (
+                const winW = window.innerWidth;
+                const winH = window.innerHeight;
+                const pr = player ? player.getBoundingClientRect() : { width: 0, height: 0 };
+                const vr = v ? v.getBoundingClientRect() : { width: 0, height: 0 };
+                const ytFsFlag = Boolean(player && (
                     player.classList.contains('ytp-fullscreen') ||
                     Boolean(document.querySelector('ytd-watch-flexy[fullscreen]')) ||
                     (typeof player.isFullscreen === 'function' && Boolean(player.isFullscreen()))
                 ));
+                const playerFills = winW > 0 && winH > 0 && pr.width >= winW * 0.95 && pr.height >= winH * 0.95;
+                const videoFills = winW > 0 && winH > 0 && (vr.width >= winW * 0.90 || vr.height >= winH * 0.90);
+                const isFullscreen = Boolean(document.fullscreenElement) && ytFsFlag && playerFills && videoFills;
                 const rawTitle = document.title || '';
                 const title = rawTitle.endsWith(' - YouTube') ? rawTitle.slice(0, -10) : rawTitle;
                 return {
@@ -1438,5 +1545,8 @@ mod tests {
         let telemetry = telemetry_script(VideoSource::YouTube);
         assert!(telemetry.contains("ytp-fullscreen"));
         assert!(telemetry.contains("ytd-watch-flexy[fullscreen]"));
+        assert!(telemetry.contains("getBoundingClientRect"));
+        assert!(telemetry.contains("innerWidth"));
+        assert!(telemetry.contains("innerHeight"));
     }
 }
